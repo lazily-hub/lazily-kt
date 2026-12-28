@@ -638,34 +638,78 @@ class ThreadSafeContext {
 
     // -- Internals: refresh / recompute (pull-based, glitch-free) ----------
 
-    private fun refreshSlot(id: Int): Boolean {
-        val node = nodes[id] as? Node.Slot ?: return false
-        // Fast path: clean cache hit (mirrors lazily-rs refresh_slot + Context).
-        if (node.hasValue && !node.dirty && !node.forceRecompute) return false
+    /** One slot being refreshed, and the frame of the dependent that pulled it. */
+    private class RefreshFrame(
+        val id: Int,
+        val node: Node.Slot,
+        val parent: RefreshFrame?,
+    ) {
+        /** Index of the dependency to look at next. */
+        var next: Int = 0
+        var dependencyChanged: Boolean = false
+    }
+
+    /** Clean cache hit (mirrors lazily-rs refresh_slot + Context). */
+    private fun isClean(node: Node.Slot): Boolean = node.hasValue && !node.dirty && !node.forceRecompute
+
+    private fun openRefresh(
+        id: Int,
+        node: Node.Slot,
+        parent: RefreshFrame?,
+    ): RefreshFrame {
         if (node.inProgress) {
             error("lazily: circular dependency detected at slot $id; a computed/memo slot depends on itself")
         }
         node.inProgress = true
+        return RefreshFrame(id, node, parent)
+    }
+
+    /**
+     * Bring slot [id] up to date, dependencies first; returns whether its value
+     * changed. As in `Context.refreshSlot`, the slots being refreshed are linked
+     * frames rather than nested calls, so a chain of any length refreshes on a
+     * constant stack. Caller holds [lock].
+     */
+    private fun refreshSlot(id: Int): Boolean {
+        val target = nodes[id] as? Node.Slot ?: return false
+        if (isClean(target)) return false
+        var frame: RefreshFrame? = openRefresh(id, target, null)
         try {
-            var dependencyChanged = false
-            // #lzktdepslist: index iteration over the dependency list (no toList()
-            // copy). The held ReentrantLock serializes the whole graph, and
-            // refreshing a dependency clears that dep's own list — not this
-            // node's — so the index view is stable across the loop.
-            val deps = node.dependencies
-            for (i in deps.indices) {
-                val dep = deps[i]
-                if (nodes[dep] is Node.Slot && refreshSlot(dep)) dependencyChanged = true
+            while (true) {
+                val current = frame!!
+                val node = current.node
+                // #lzktdepslist: index iteration over the dependency list (no toList()
+                // copy). The held ReentrantLock serializes the whole graph, and
+                // refreshing a dependency clears that dep's own list — not this
+                // node's — so the index view is stable across the loop.
+                val deps = node.dependencies
+                var pulled: RefreshFrame? = null
+                while (pulled == null && current.next < deps.size) {
+                    val dep = deps[current.next++]
+                    val depNode = nodes[dep] as? Node.Slot ?: continue
+                    if (!isClean(depNode)) pulled = openRefresh(dep, depNode, current)
+                }
+                if (pulled != null) {
+                    frame = pulled
+                    continue
+                }
+                val changed =
+                    if (!node.hasValue || node.forceRecompute || current.dependencyChanged) {
+                        recomputeSlotNow(current.id, node)
+                    } else {
+                        node.dirty = false
+                        node.forceRecompute = false
+                        false
+                    }
+                node.inProgress = false
+                frame = current.parent ?: return changed
+                if (changed) frame.dependencyChanged = true
             }
-            val needsRecompute = !node.hasValue || node.forceRecompute || dependencyChanged
-            if (!needsRecompute) {
-                node.dirty = false
-                node.forceRecompute = false
-                return false
-            }
-            return recomputeSlotNow(id, node)
         } finally {
-            node.inProgress = false
+            while (frame != null) {
+                frame.node.inProgress = false
+                frame = frame.parent
+            }
         }
     }
 

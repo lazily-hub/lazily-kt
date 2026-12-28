@@ -50,6 +50,9 @@ private const val INITIAL_NODE_CAPACITY = 16
 /** Bound on [AsyncContext.settle]'s re-check loop. */
 private const val SETTLE_ROUNDS = 256
 
+/** Default of [AsyncContext.nestedReads]. */
+private const val NESTED_READS = 200
+
 class AsyncContext(
     dispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : AutoCloseable {
@@ -83,22 +86,10 @@ class AsyncContext(
     private var disposalDepth = 0
 
     /**
-     * Depth of an in-progress multi-root invalidation drain that owns its own
-     * terminal flush (`#lzsignaleager` clause 3). While positive, [invalidateSlot]
-     * marks its cone dirty but does **not** flush effects — the drain's caller
-     * flushes exactly once when every root has been marked.
-     *
-     * This is what makes the async [batch] coalesce like the synchronous
-     * `Context.flushBatched`: a per-cell flush mid-drain launches one puller run
-     * per write, and because puller runs (and their computes) are dispatched
-     * rather than inline, a run's compute can begin before the next write's
-     * invalidation supersedes it — materializing the signal more than once per
-     * batch under some schedules (green locally, red under CI's scheduling).
-     * Suppressing the mid-drain flush makes a batch launch exactly one coalesced
-     * puller run, hence one compute, regardless of scheduling. Only read or
-     * written under [lock].
+     * How many inline computeds may nest their reads before a read looks at the
+     * known dependencies first, see [computeInOrder]. A variable for tests.
      */
-    private var flushSuppressed = 0
+    internal var nestedReads = NESTED_READS
 
     // -- Handles ----------------------------------------------------------
 
@@ -287,21 +278,20 @@ class AsyncContext(
         handle: AsyncSource<T>,
         value: T,
     ) {
-        val dependents: List<Int> =
-            locked {
-                val node =
-                    nodes[handle.id] as? AsyncNode.Cell
-                        ?: throw DisposedNodeException(handle.id, "cell")
-                @Suppress("UNCHECKED_CAST")
-                if (node.value == value) return
-                node.value = value
-                if (batchDepth > 0) {
-                    batchedCells.add(handle.id)
-                    return
-                }
-                node.dependents.toList()
+        val superseded = ArrayList<Superseded>()
+        locked {
+            val node =
+                nodes[handle.id] as? AsyncNode.Cell
+                    ?: throw DisposedNodeException(handle.id, "cell")
+            if (node.value == value) return
+            node.value = value
+            if (batchDepth > 0) {
+                batchedCells.add(handle.id)
+                return
             }
-        invalidateDependents(dependents)
+            invalidateLocked(node.dependents, HashSet(), superseded)
+        }
+        superseded.forEach(Superseded::release)
         flushEffects()
     }
 
@@ -378,7 +368,21 @@ class AsyncContext(
     @Suppress("UNCHECKED_CAST")
     fun <T : Any> get(handle: AsyncComputed<T>): T? = doGet(handle.id) as T?
 
-    private fun doGet(slotId: Int): Any? {
+    /**
+     * The cached value, computed here and now if the slot computes inline.
+     * [depth] counts the inline computes this read is nested in.
+     */
+    internal fun doGet(
+        slotId: Int,
+        depth: Int = 0,
+    ): Any? = if (depth < nestedReads) computeInline(slotId, depth, null) else computeInOrder(slotId, depth)
+
+    private fun computeInline(
+        slotId: Int,
+        depth: Int,
+        failed: FailedRead?,
+    ): Any? {
+        var known = failed
         while (true) {
             val pending =
                 locked {
@@ -388,7 +392,8 @@ class AsyncContext(
                     compute to slot.revision
                 }
             val dependencies = LinkedHashSet<Int>()
-            val value = pending.first(AsyncComputeContext(this, slotId, dependencies))
+            val value = pending.first(AsyncComputeContext(this, slotId, dependencies, depth + 1, known))
+            known = null
             val published =
                 locked {
                     val slot = nodes[slotId] as? AsyncNode.Slot ?: return null
@@ -400,6 +405,59 @@ class AsyncContext(
                     value
                 }
             if (published !== RETRY_SYNC_COMPUTE) return published
+        }
+    }
+
+    /** One inline slot without a value, and what it read the last time. */
+    private class InlineFrame(
+        val id: Int,
+        val dependencies: List<Int>,
+    ) {
+        /** Index of the dependency to look at next. */
+        var next: Int = 0
+        var failed: FailedRead? = null
+    }
+
+    /** A frame for [slotId] if reading it would compute it inline. */
+    private fun inlineFrame(slotId: Int): InlineFrame? =
+        locked {
+            val slot = nodes[slotId] as? AsyncNode.Slot
+            if (slot?.syncCompute == null || slot.state is SlotState.Resolved) return null
+            InlineFrame(slotId, slot.dependencies.toList())
+        }
+
+    /**
+     * Read [slotId] after computing what it is known to read, deepest first, so
+     * that no compute finds a stale one to nest in. Left to the computes alone, a
+     * write below a long chain would nest one compute per level.
+     *
+     * A compute that throws ends the walk of its reader's dependencies: the reader
+     * runs next and meets the failure where it reads that slot, as it would nested.
+     */
+    private fun computeInOrder(
+        slotId: Int,
+        depth: Int,
+    ): Any? {
+        val open = arrayListOf(inlineFrame(slotId) ?: return computeInline(slotId, depth, null))
+        val visited = hashSetOf(slotId)
+        while (true) {
+            val frame = open.last()
+            var pulled: InlineFrame? = null
+            while (pulled == null && frame.failed == null && frame.next < frame.dependencies.size) {
+                val dependency = frame.dependencies[frame.next++]
+                if (visited.add(dependency)) pulled = inlineFrame(dependency)
+            }
+            if (pulled != null) {
+                open.add(pulled)
+                continue
+            }
+            open.removeAt(open.lastIndex)
+            val reader = open.lastOrNull() ?: return computeInline(slotId, depth, frame.failed)
+            try {
+                computeInline(frame.id, depth, frame.failed)
+            } catch (thrown: Throwable) {
+                reader.failed = FailedRead(frame.id, thrown)
+            }
         }
     }
 
@@ -596,6 +654,7 @@ class AsyncContext(
 
     /** What a locked teardown leaves for the suspending tail to finish. */
     private class DisposePlan(
+        @JvmField val superseded: List<Superseded>,
         @JvmField val cleanup: (suspend () -> Unit)?,
         @JvmField val runJob: Job?,
     )
@@ -611,6 +670,7 @@ class AsyncContext(
                 val resolved = resolveLocked(node) ?: return@locked null
                 disposeLocked(node.nodeId, resolved)
             } ?: return
+        plan.superseded.forEach(Superseded::release)
         plan.runJob?.cancelAndJoin()
         plan.cleanup?.let { c ->
             try {
@@ -645,6 +705,7 @@ class AsyncContext(
         freeIds.addLast(id)
         var cleanup: (suspend () -> Unit)? = null
         var runJob: Job? = null
+        val superseded = ArrayList<Superseded>()
         val dependents: List<Int> =
             when (node) {
                 is AsyncNode.Cell -> node.dependents.toList()
@@ -652,8 +713,7 @@ class AsyncContext(
                     for (dep in node.dependencies) detachDependentLocked(dep, id)
                     // Supersede anyone awaiting this slot: they re-resolve, find the
                     // arena slot empty, and get the DisposedNodeException.
-                    node.job?.cancel()
-                    node.inFlight?.complete(Outcome.Retry)
+                    superseded.add(Superseded(node.job, node.inFlight))
                     node.dependents.toList()
                 }
                 is AsyncNode.Effect -> {
@@ -674,18 +734,16 @@ class AsyncContext(
             for (d in dependents) detachDependencyLocked(d, id)
             disposalDepth++
             try {
-                for (d in dependents) {
-                    // Effects reached by the walk are deliberately left alone —
-                    // disposal is not a publish. Slots are invalidated so a
-                    // dependent cannot serve a value it computed through the
-                    // node being torn down.
-                    if (nodes[d] is AsyncNode.Slot) invalidateSlot(d)
-                }
+                // Effects reached by the walk are deliberately left alone —
+                // disposal is not a publish. Slots are invalidated so a
+                // dependent cannot serve a value it computed through the
+                // node being torn down.
+                invalidateLocked(dependents, HashSet(), superseded)
             } finally {
                 disposalDepth--
             }
         }
-        return DisposePlan(cleanup, runJob)
+        return DisposePlan(superseded, cleanup, runJob)
     }
 
     /** Remove [dependentId] from [depId]'s reverse edge set. Caller holds [lock]. */
@@ -756,31 +814,26 @@ class AsyncContext(
         return try {
             run(this)
         } finally {
-            val drained: List<Int> =
+            val superseded = ArrayList<Superseded>()
+            val drained =
                 locked {
                     batchDepth -= 1
-                    if (batchDepth == 0) batchedCells.toList().also { batchedCells.clear() } else emptyList()
-                }
-            if (drained.isNotEmpty()) {
-                // Mark every batched cell's cone dirty WITHOUT flushing mid-drain
-                // (`flushSuppressed`), then flush effects exactly once at the
-                // boundary — mirroring the synchronous `Context.flushBatched`
-                // (one frontier pass + one flush). A per-cell flush would launch
-                // one puller run per write and let the signal materialize more
-                // than once per batch under async scheduling (#lzsignaleager
-                // clause 3, #lzcellkernel).
-                locked { flushSuppressed += 1 }
-                try {
-                    for (cellId in drained) {
-                        val dependents =
-                            locked {
-                                (nodes[cellId] as? AsyncNode.Cell)?.dependents?.toList() ?: emptyList()
-                            }
-                        invalidateDependents(dependents)
+                    if (batchDepth > 0 || batchedCells.isEmpty()) return@locked false
+                    // One frontier over every batched cell and one flush, like the
+                    // synchronous `Context.flushBatched`. A flush per cell would launch
+                    // one puller run per write and let the signal materialize more
+                    // than once per batch under async scheduling (#lzsignaleager
+                    // clause 3, #lzcellkernel).
+                    val visited = HashSet<Int>()
+                    for (cellId in batchedCells) {
+                        val cell = nodes[cellId] as? AsyncNode.Cell ?: continue
+                        invalidateLocked(cell.dependents, visited, superseded)
                     }
-                } finally {
-                    locked { flushSuppressed -= 1 }
+                    batchedCells.clear()
+                    true
                 }
+            if (drained) {
+                superseded.forEach(Superseded::release)
                 flushEffects()
             }
         }
@@ -789,37 +842,15 @@ class AsyncContext(
     // -- Internal: invalidation, dependency edges, effect scheduling -------
 
     /**
-     * Clear several derived roots atomically on the async graph. The outer
-     * re-entrant lock keeps readers from observing a partially-cleared set.
-     * One visited frontier marks every root and shared descendant once, then
-     * effects are dispatched after the lock is released.
+     * Clear several derived roots atomically on the async graph: readers never
+     * observe a partially-cleared set, and effects are dispatched after the lock
+     * is released.
      */
     internal fun invalidateSlots(ids: IntArray) {
         if (ids.isEmpty()) return
-        locked {
-            val stack = ArrayDeque<Int>()
-            ids.forEach(stack::addLast)
-            val visited = HashSet<Int>()
-            while (stack.isNotEmpty()) {
-                val slotId = stack.removeLast()
-                if (!visited.add(slotId)) continue
-                val slot = nodes[slotId] as? AsyncNode.Slot ?: continue
-                slot.revision += 1
-                slot.state = SlotState.Empty
-                slot.value = null
-                slot.job?.cancel()
-                slot.inFlight?.complete(Outcome.Retry)
-                slot.job = null
-                slot.inFlight = null
-                for (dependent in slot.dependents) {
-                    when (nodes[dependent]) {
-                        is AsyncNode.Effect -> scheduleEffectLocked(dependent)
-                        is AsyncNode.Slot -> stack.addLast(dependent)
-                        else -> {}
-                    }
-                }
-            }
-        }
+        val superseded = ArrayList<Superseded>()
+        locked { invalidateLocked(ids.asList(), HashSet(), superseded) }
+        superseded.forEach(Superseded::release)
         flushEffects()
     }
 
@@ -830,55 +861,50 @@ class AsyncContext(
             slot.state is SlotState.Resolved
         }
 
-    private fun invalidateDependents(dependents: List<Int>) {
-        // Process a stable snapshot; invalidation can cascade.
-        val toInvalidate = ArrayList<Int>()
-        val effects = ArrayList<Int>()
-        for (depId in dependents) {
-            locked {
-                val node = nodes[depId]
-                if (node is AsyncNode.Effect) {
-                    effects.add(depId)
-                } else if (node is AsyncNode.Slot) {
-                    toInvalidate.add(depId)
-                }
-            }
+    /** The in-flight compute of an invalidated slot, and those who wait for it. */
+    private class Superseded(
+        private val job: Job?,
+        private val inFlight: CompletableDeferred<Outcome>?,
+    ) {
+        fun release() {
+            job?.cancel()
+            inFlight?.complete(Outcome.Retry)
         }
-        for (slotId in toInvalidate) invalidateSlot(slotId)
-        for (effectId in effects) locked { scheduleEffectLocked(effectId) }
     }
 
-    private fun invalidateSlot(slotId: Int) {
-        val (slotDeps, effectDeps) =
-            locked {
-                val slot = nodes[slotId] as? AsyncNode.Slot ?: return
-                // Bump revision, clear cached state, supersede in-flight waiters.
-                slot.revision += 1
-                slot.state = SlotState.Empty
-                slot.value = null
-                val priorJob = slot.job
-                val priorInFlight = slot.inFlight
-                slot.job = null
-                slot.inFlight = null
-                priorJob?.cancel()
-                priorInFlight?.complete(Outcome.Retry)
-                val sd = ArrayList<Int>()
-                val ed = ArrayList<Int>()
-                for (d in slot.dependents) {
-                    when (nodes[d]) {
-                        is AsyncNode.Effect -> ed.add(d)
-                        else -> sd.add(d)
-                    }
-                }
-                sd to ed
+    /**
+     * Clear every slot reachable from [dependents], each once, and schedule the
+     * effects on the way; the effects among [dependents] come last. Caller holds
+     * [lock], and releases [superseded] and flushes the effects when the whole
+     * walk is done and the lock is free: either can resume a reader on this very
+     * thread, which must not find the part of the cone still to be cleared.
+     */
+    private fun invalidateLocked(
+        dependents: Collection<Int>,
+        visited: MutableSet<Int>,
+        superseded: MutableList<Superseded>,
+    ) {
+        val stack = ArrayDeque<Int>()
+        dependents.filterTo(stack) { nodes[it] is AsyncNode.Slot }
+        stack.reverse()
+        while (stack.isNotEmpty()) {
+            val slotId = stack.removeLast()
+            val slot = nodes[slotId] as? AsyncNode.Slot ?: continue
+            if (!visited.add(slotId)) continue
+            // Bump revision, clear cached state, supersede in-flight waiters.
+            slot.revision += 1
+            slot.state = SlotState.Empty
+            slot.value = null
+            if (slot.job != null || slot.inFlight != null) superseded.add(Superseded(slot.job, slot.inFlight))
+            slot.job = null
+            slot.inFlight = null
+            val children = ArrayList<Int>()
+            for (dependent in slot.dependents) {
+                if (nodes[dependent] is AsyncNode.Effect) scheduleEffectLocked(dependent) else children.add(dependent)
             }
-        for (effectId in effectDeps) locked { scheduleEffectLocked(effectId) }
-        for (child in slotDeps) invalidateSlot(child)
-        // A disposal cascade is mark-only. Flushing here would not just run the
-        // effects this walk reached (`scheduleEffectLocked` already dropped
-        // those) — it would drain any *pre-existing* queue entry, firing an
-        // unrelated effect as a side effect of a teardown.
-        if (effectDeps.isNotEmpty() && locked { disposalDepth == 0 && flushSuppressed == 0 }) flushEffects()
+            for (child in children.asReversed()) stack.addLast(child)
+        }
+        for (dependent in dependents) scheduleEffectLocked(dependent)
     }
 
     private fun updateDependenciesLocked(
@@ -1027,6 +1053,10 @@ class AsyncComputeContext internal constructor(
     private val ctx: AsyncContext,
     private val nodeId: Int,
     private val dependencies: MutableSet<Int>,
+    /** How many inline computes this one is nested in. */
+    private val depth: Int = 0,
+    /** A dependency that was computed before this compute, and threw. */
+    private val failed: FailedRead? = null,
 ) {
     /** Read a source synchronously, recording it as a dependency. */
     fun <T : Any> get(handle: AsyncContext.AsyncSource<T>): T {
@@ -1041,7 +1071,9 @@ class AsyncComputeContext internal constructor(
      */
     fun <T : Any> get(handle: AsyncContext.AsyncComputed<T>): T? {
         dependencies.add(handle.id)
-        return ctx.get(handle)
+        if (failed?.id == handle.id) throw failed.thrown
+        @Suppress("UNCHECKED_CAST")
+        return ctx.doGet(handle.id, depth) as T?
     }
 
     @Deprecated("Reads are unified — use get (#lzcellkernel).", ReplaceWith("get(handle)"))
@@ -1118,6 +1150,12 @@ private sealed class Outcome {
 }
 
 private object RETRY_SYNC_COMPUTE
+
+/** What computing slot [id] threw. */
+internal class FailedRead(
+    val id: Int,
+    val thrown: Throwable,
+)
 
 /**
  * A teardown scope over an [AsyncContext]: nodes created through it are disposed
