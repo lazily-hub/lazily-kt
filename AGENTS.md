@@ -95,7 +95,9 @@ and `Reactive.trackedSharedRead_registers_edge` formal pins.
       *without scheduling its effects* (disposal is not a publish), and recycle
       the id. A disposed node reads as `DisposedNodeException`. A handle whose
       recycled id now holds another kind is a no-op: the kind is read from the
-      arena, never remembered by the caller.
+      arena, never remembered by the caller. The `AsyncContext` ones, and its
+      `dispose()`, finish also when their caller is cancelled, and then throw the
+      cancellation.
     - `ctx.scope()` → `TeardownScope` / `ThreadSafeTeardownScope` /
       `AsyncTeardownScope`, with `adopt`, per-kind factories, `disarm`, and
       `end`. Members tear down in **reverse creation order** — graph state is

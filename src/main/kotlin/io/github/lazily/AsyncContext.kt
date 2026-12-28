@@ -9,7 +9,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
@@ -168,19 +167,15 @@ class AsyncContext(
      * Cancel all in-flight computations, run stored effect cleanups, and await
      * their completion. Satisfies cancellation contract #4. The [AsyncContext]
      * is unusable afterwards.
+     *
+     * Cancelling the caller does not stop this. The cancellation is thrown once
+     * everything has ended.
      */
     suspend fun dispose() {
         val cleanups = ArrayList<suspend () -> Unit>()
-        val jobs = ArrayList<Job>()
         locked {
             for (node in nodes) {
-                if (node is AsyncNode.Effect) {
-                    node.cleanup?.let { cleanups.add(it) }
-                    node.runJob?.let { jobs.add(it) }
-                }
-                if (node is AsyncNode.Slot) {
-                    node.job?.let { jobs.add(it) }
-                }
+                if (node is AsyncNode.Effect) node.cleanup?.let { cleanups.add(it) }
             }
             pendingEffects.clear()
             scheduledEffects.clear()
@@ -188,17 +183,42 @@ class AsyncContext(
             nextId = 1
             freeIds.clear()
         }
-        for (cleanup in cleanups) {
+        for (cleanup in cleanups) finishCleanup(cleanup)
+        val all = scope.coroutineContext.job
+        all.cancel()
+        // One by one: the caller can be one of them, and cannot wait for itself.
+        awaitRuns(all.children.toList())
+        currentCoroutineContext().ensureActive()
+    }
+
+    /** Run [cleanup] to its end, also in a coroutine that is or gets cancelled. */
+    private suspend fun finishCleanup(cleanup: suspend () -> Unit) {
+        withContext(NonCancellable) {
             try {
                 cleanup()
             } catch (_: Throwable) {
             }
         }
-        scope.coroutineContext.job.cancelAndJoin()
-        for (job in jobs) {
-            try {
-                job.join()
-            } catch (_: Throwable) {
+    }
+
+    /**
+     * Wait until [runs] have ended, also in a coroutine that is or gets cancelled.
+     * A run that is the caller itself, or that waits here for the caller, is
+     * skipped: neither would ever end.
+     */
+    private suspend fun awaitRuns(runs: List<Job>) {
+        val self = currentCoroutineContext()[RunMarker]?.job
+        withContext(NonCancellable) {
+            for (run in runs) {
+                if (self == null) {
+                    run.join()
+                } else if (RunWaits.begin(self, run)) {
+                    try {
+                        run.join()
+                    } finally {
+                        RunWaits.end(self, run)
+                    }
+                }
             }
         }
     }
@@ -224,7 +244,7 @@ class AsyncContext(
         repeat(SETTLE_ROUNDS) {
             val jobs =
                 locked {
-                    nodes.filterIsInstance<AsyncNode.Effect>().mapNotNull { it.runJob }
+                    nodes.filterIsInstance<AsyncNode.Effect>().mapNotNull { it.runs.lastOrNull() }
                 }
             val queued = locked { pendingEffects.isNotEmpty() }
             if (!queued && jobs.all { it.isCompleted }) return
@@ -545,7 +565,7 @@ class AsyncContext(
         // Lazy, so that the job is attached before the compute can run: a write
         // that supersedes the compute from its first read on finds it to cancel.
         val job =
-            scope.launch(start = CoroutineStart.LAZY) {
+            launchRun {
                 val computeCtx = AsyncComputeContext(this@AsyncContext, run)
                 val result: Result<Any?> =
                     try {
@@ -558,7 +578,7 @@ class AsyncContext(
                         // Slot removed, or stale completion (Computing ->
                         // Computing): discard, signal retry.
                         completion.complete(Outcome.Retry)
-                        return@launch
+                        return@launchRun
                     }
                     result
                         .onSuccess { value ->
@@ -580,6 +600,12 @@ class AsyncContext(
         return completion
     }
 
+    /** A run of a compute or an effect: [body], not started yet. */
+    private fun launchRun(body: suspend CoroutineScope.() -> Unit): Job {
+        val marker = RunMarker()
+        return scope.launch(marker, CoroutineStart.LAZY, body).also { marker.job = it }
+    }
+
     // -- Async effects ----------------------------------------------------
 
     /**
@@ -596,7 +622,7 @@ class AsyncContext(
                         effectFn = effect,
                         cleanup = null,
                         dependencies = LinkedHashSet(),
-                        runJob = null,
+                        runs = ArrayList(1),
                         forceRun = true,
                     )
                 scheduleEffectLocked(id)
@@ -661,16 +687,21 @@ class AsyncContext(
 
     /** What a locked teardown leaves for the suspending tail to finish. */
     private class DisposePlan(
-        @JvmField val node: AsyncNode,
         @JvmField val superseded: List<Superseded>,
         @JvmField val cleanup: (suspend () -> Unit)?,
-        @JvmField val runJob: Job?,
+        /** The runs of a disposed effect, or `null` when there is nothing to wait for. */
+        @JvmField val runs: List<Job>?,
     )
 
     /**
      * Tear [node] out of the graph. See `Context.disposeNode` for the shared
      * contract; the graph mutation happens under [lock] and the cancellation and
      * cleanup happen after it is released.
+     *
+     * Cancelling the caller does not stop this. For an effect, the cancellation is
+     * thrown once its run and its cleanup have ended. So a caller that can be
+     * cancelled disposes several effects with an [AsyncTeardownScope], or under
+     * [NonCancellable].
      */
     suspend fun disposeNode(node: AsyncGraphNode) {
         val plan =
@@ -679,29 +710,12 @@ class AsyncContext(
                 disposeLocked(node.nodeId, resolved)
             } ?: return
         plan.superseded.forEach(Superseded::release)
-        plan.runJob?.let { run ->
-            run.cancel()
-            // An effect that disposes itself is that run, and cannot wait for its own
-            // end. It stops here instead, unless [AsyncTeardownScope.end] has more to do.
-            if (currentCoroutineContext()[EffectRun]?.node === plan.node) {
-                currentCoroutineContext().ensureActive()
-            } else {
-                run.join()
-            }
-        }
-        plan.cleanup?.let { c ->
-            try {
-                c()
-            } catch (_: Throwable) {
-            }
-        }
-    }
-
-    /** Marks the coroutine of a run of [node], and the coroutines started in it. */
-    private class EffectRun(
-        @JvmField val node: AsyncNode,
-    ) : AbstractCoroutineContextElement(EffectRun) {
-        companion object Key : CoroutineContext.Key<EffectRun>
+        val runs = plan.runs ?: return
+        runs.forEach(Job::cancel)
+        awaitRuns(runs)
+        plan.cleanup?.let { finishCleanup(it) }
+        // Also stops an effect that disposed itself.
+        currentCoroutineContext().ensureActive()
     }
 
     /** Tear down an async slot. See [disposeNode]. */
@@ -712,8 +726,11 @@ class AsyncContext(
 
     /** Tear down both halves of a signal, puller first. */
     suspend fun disposeSignalNode(handle: AsyncSignalHandle<*>) {
-        disposeNode(handle.effect)
-        disposeNode(handle.slot)
+        withContext(NonCancellable) {
+            disposeNode(handle.effect)
+            disposeNode(handle.slot)
+        }
+        currentCoroutineContext().ensureActive()
     }
 
     /**
@@ -728,7 +745,7 @@ class AsyncContext(
         nodes[id] = null
         freeIds.addLast(id)
         var cleanup: (suspend () -> Unit)? = null
-        var runJob: Job? = null
+        var runs: List<Job>? = null
         val superseded = ArrayList<Superseded>()
         val dependents: List<Int> =
             when (node) {
@@ -750,7 +767,7 @@ class AsyncContext(
                     // churn grew each source's dependent set without bound.
                     for (dep in node.dependencies) detachDependentLocked(dep, id)
                     cleanup = node.cleanup
-                    runJob = node.runJob
+                    runs = node.runs.toList()
                     emptyList()
                 }
             }
@@ -767,7 +784,7 @@ class AsyncContext(
                 disposalDepth--
             }
         }
-        return DisposePlan(node, superseded, cleanup, runJob)
+        return DisposePlan(superseded, cleanup, runs)
     }
 
     /** Remove [dependentId] from [depId]'s reverse edge set. Caller holds [lock]. */
@@ -1032,25 +1049,21 @@ class AsyncContext(
         node.forceRun = false
         // Emptied when read: a lazy job keeps its block, so a plain capture would
         // chain every past run of the effect to the latest.
-        val previous = AtomicReference(node.runJob)
+        val previous = AtomicReference(node.runs.lastOrNull())
         val runJob =
-            scope.launch(EffectRun(node), start = CoroutineStart.LAZY) {
+            launchRun {
                 // Serialized per effect: wait for the previous run to settle.
                 previous.getAndSet(null)?.join()
                 val prevCleanup =
                     locked {
                         // A disposed node's cleanup belongs to its disposal.
-                        if (nodes.getOrNull(id) !== node) return@launch
+                        if (nodes.getOrNull(id) !== node) return@launchRun
                         node.cleanup?.also { node.cleanup = null }
                     }
-                // Cleanup-before-body.
-                if (prevCleanup != null) {
-                    try {
-                        prevCleanup()
-                    } catch (_: Throwable) {
-                    }
-                }
-                if (!isActive) return@launch
+                // Cleanup-before-body. A disposal that cancels this run finds no
+                // cleanup in the node any more, and waits for this one instead.
+                if (prevCleanup != null) finishCleanup(prevCleanup)
+                if (!isActive) return@launchRun
                 val run = AsyncRun(id, node, revision = 0L)
                 val computeCtx = AsyncComputeContext(this@AsyncContext, run)
                 val effectFn = node.effectFn
@@ -1067,16 +1080,10 @@ class AsyncContext(
                         !current
                     }
                 // Disposed mid-run — undo this run's side effects (outside the lock).
-                if (disposed) {
-                    newCleanup?.let { c ->
-                        try {
-                            c()
-                        } catch (_: Throwable) {
-                        }
-                    }
-                }
+                if (disposed && newCleanup != null) finishCleanup(newCleanup)
             }
-        node.runJob = runJob
+        node.runs.removeAll(Job::isCompleted)
+        node.runs.add(runJob)
         return runJob
     }
 
@@ -1172,7 +1179,8 @@ private sealed class AsyncNode {
         @JvmField val effectFn: suspend AsyncComputeContext.() -> (suspend () -> Unit)?,
         @JvmField var cleanup: (suspend () -> Unit)?,
         @JvmField var dependencies: MutableSet<Int>,
-        @JvmField var runJob: Job?,
+        /** The runs that may not have ended, oldest first; each waits for the one before. */
+        @JvmField val runs: MutableList<Job>,
         @JvmField var forceRun: Boolean,
     ) : AsyncNode()
 }
@@ -1202,6 +1210,49 @@ private sealed class Outcome {
 }
 
 private object RETRY_SYNC_COMPUTE
+
+/** Marks the coroutine [job] of a run, and the coroutines started in it. */
+private class RunMarker : AbstractCoroutineContextElement(RunMarker) {
+    lateinit var job: Job
+
+    companion object Key : CoroutineContext.Key<RunMarker>
+}
+
+/**
+ * Which runs wait for which others to end, in all contexts. These waits ignore
+ * cancellation, so a circle of them, such as two effects that dispose each other,
+ * would never end.
+ */
+private object RunWaits {
+    private val waits = HashMap<Job, MutableList<Job>>()
+
+    /** Record that [waiter] waits for [target], or return false if that closes a circle. */
+    @Synchronized
+    fun begin(
+        waiter: Job,
+        target: Job,
+    ): Boolean {
+        val open = arrayListOf(target)
+        val seen = HashSet<Job>()
+        while (open.isNotEmpty()) {
+            val job = open.removeAt(open.lastIndex)
+            if (job === waiter) return false
+            if (seen.add(job)) waits[job]?.let(open::addAll)
+        }
+        waits.getOrPut(waiter) { ArrayList() }.add(target)
+        return true
+    }
+
+    @Synchronized
+    fun end(
+        waiter: Job,
+        target: Job,
+    ) {
+        val targets = waits.getValue(waiter)
+        targets.remove(target)
+        if (targets.isEmpty()) waits.remove(waiter)
+    }
+}
 
 /** One run of the compute or effect body of [node], which had [id] when it began. */
 internal class AsyncRun(
