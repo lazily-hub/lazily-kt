@@ -344,9 +344,9 @@ sealed interface CommandMessage {
     fun encodeJson(): ByteArray = commandJson.encodeToString(JsonElement.serializer(), toJson()).encodeToByteArray()
 
     companion object {
-        fun decodeJson(data: ByteArray): CommandMessage = fromJson(commandJson.parseToJsonElement(data.decodeToString()))
+        fun decodeJson(data: ByteArray): CommandMessage = fromJson(JsonTree.parse(commandJson, data.decodeToString()))
 
-        fun decodeJson(data: String): CommandMessage = fromJson(commandJson.parseToJsonElement(data))
+        fun decodeJson(data: String): CommandMessage = fromJson(JsonTree.parse(commandJson, data))
 
         fun fromJson(element: JsonElement): CommandMessage {
             val obj = element.commandObject("CommandMessage")

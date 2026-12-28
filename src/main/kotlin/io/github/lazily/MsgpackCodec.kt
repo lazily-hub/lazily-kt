@@ -92,21 +92,35 @@ fun IpcMessage.Companion.decodeMsgpack(bytes: ByteArray): IpcMessage = IpcMessag
 private class Packer(
     private val out: ByteArrayOutputStream,
 ) {
-    fun writeValue(value: JsonElement) {
-        when (value) {
-            is JsonNull -> byte(0xc0)
-            is JsonPrimitive -> primitive(value)
-            is JsonArray -> {
-                arrayHeader(value.size)
-                for (element in value) writeValue(element)
-            }
-            is JsonObject -> {
-                mapHeader(value.size)
-                for ((name, element) in value) {
-                    str(name)
-                    writeValue(element)
+    fun writeValue(root: JsonElement) {
+        // The containers being written, innermost last. A map entry is its name
+        // followed by its value; an array element has no name.
+        val open = ArrayList<Iterator<Pair<String?, JsonElement>>>()
+
+        fun begin(value: JsonElement) {
+            when (value) {
+                is JsonNull -> byte(0xc0)
+                is JsonPrimitive -> primitive(value)
+                is JsonArray -> {
+                    arrayHeader(value.size)
+                    open.add(value.asSequence().map { null to it }.iterator())
+                }
+                is JsonObject -> {
+                    mapHeader(value.size)
+                    open.add(value.asSequence().map { it.key to it.value }.iterator())
                 }
             }
+        }
+        begin(root)
+        while (open.isNotEmpty()) {
+            val top = open.last()
+            if (!top.hasNext()) {
+                open.removeAt(open.lastIndex)
+                continue
+            }
+            val (name, value) = top.next()
+            if (name != null) str(name)
+            begin(value)
         }
     }
 
@@ -232,7 +246,60 @@ private class Unpacker(
 
     fun eof(): Boolean = pos >= buf.size
 
+    /** One container being read: [remaining] items to go, each a key and a value in a map. */
+    private class Frame(
+        var remaining: Int,
+        val items: ArrayList<JsonElement>?,
+        val fields: LinkedHashMap<String, JsonElement>?,
+    ) {
+        /** The map key read before its value; `null` while a key comes next. */
+        var key: String? = null
+
+        fun toElement(): JsonElement = items?.let { JsonArray(it) } ?: JsonObject(fields!!)
+    }
+
+    // The containers being read, innermost last: how deep a frame nests is up to
+    // the peer, so they live on the heap.
+    private val open = ArrayList<Frame>()
+
     fun readValue(): JsonElement {
+        while (true) {
+            // `null`: the value is a container, now open.
+            var value: JsonElement? = readScalarOrOpen()
+            while (true) {
+                val frame = open.lastOrNull() ?: return value!!
+                if (value != null) {
+                    add(frame, value)
+                    value = null
+                }
+                if (frame.remaining > 0) break
+                open.removeAt(open.lastIndex)
+                value = frame.toElement()
+            }
+        }
+    }
+
+    private fun add(
+        frame: Frame,
+        value: JsonElement,
+    ) {
+        val key = frame.key
+        when {
+            frame.items != null -> frame.items.add(value)
+            key != null -> {
+                frame.fields!![key] = value
+                frame.key = null
+            }
+            value is JsonPrimitive && value.isString -> {
+                frame.key = value.content
+                return
+            }
+            else -> MsgpackCodec.fail("named-field maps require string keys, got ${JsonTree.elideDeep(value)}")
+        }
+        frame.remaining -= 1
+    }
+
+    private fun readScalarOrOpen(): JsonElement? {
         val tag = u8()
         return when {
             tag <= 0x7f -> JsonPrimitive(tag.toLong())
@@ -260,33 +327,35 @@ private class Unpacker(
             tag == 0xd1 -> JsonPrimitive(uint(2).toShort().toLong())
             tag == 0xd2 -> JsonPrimitive(uint(4).toInt().toLong())
             tag == 0xd3 -> JsonPrimitive(uint(8))
-            tag == 0xd9 -> JsonPrimitive(str(uint(1).toInt()))
-            tag == 0xda -> JsonPrimitive(str(uint(2).toInt()))
-            tag == 0xdb -> JsonPrimitive(str(uint(4).toInt()))
-            tag == 0xdc -> array(uint(2).toInt())
-            tag == 0xdd -> array(uint(4).toInt())
-            tag == 0xde -> map(uint(2).toInt())
-            tag == 0xdf -> map(uint(4).toInt())
+            tag == 0xd9 -> JsonPrimitive(str(length(uint(1))))
+            tag == 0xda -> JsonPrimitive(str(length(uint(2))))
+            tag == 0xdb -> JsonPrimitive(str(length(uint(4))))
+            tag == 0xdc -> array(length(uint(2)))
+            tag == 0xdd -> array(length(uint(4)))
+            tag == 0xde -> map(length(uint(2)))
+            tag == 0xdf -> map(length(uint(4)))
             else -> MsgpackCodec.fail("unsupported MessagePack value in frame: 0x${tag.toString(16)}")
         }
     }
 
-    private fun array(count: Int): JsonArray {
-        val out = ArrayList<JsonElement>(count)
-        repeat(count) { out.add(readValue()) }
-        return JsonArray(out)
+    // Nothing is reserved for a declared count: nested headers can each claim
+    // the bytes that remain, and the lists grow with what is really read.
+    private fun array(count: Int): JsonElement? {
+        if (count > buf.size - pos) MsgpackCodec.fail("frame truncated inside an array of $count elements")
+        open.add(Frame(count, ArrayList(), null))
+        return null
     }
 
-    private fun map(count: Int): JsonObject {
-        val out = LinkedHashMap<String, JsonElement>(count.coerceAtLeast(1))
-        repeat(count) {
-            val key = readValue()
-            if (key !is JsonPrimitive || !key.isString) {
-                MsgpackCodec.fail("named-field maps require string keys, got $key")
-            }
-            out[key.content] = readValue()
-        }
-        return JsonObject(out)
+    private fun map(count: Int): JsonElement? {
+        if (count > (buf.size - pos) / 2) MsgpackCodec.fail("frame truncated inside a map of $count entries")
+        open.add(Frame(count, null, LinkedHashMap()))
+        return null
+    }
+
+    /** A declared length. No frame this binding can hold is longer than an `Int`. */
+    private fun length(declared: Long): Int {
+        if (declared > Int.MAX_VALUE) MsgpackCodec.fail("frame declares an impossible length: $declared")
+        return declared.toInt()
     }
 
     private fun u8(): Int {
@@ -307,7 +376,7 @@ private class Unpacker(
     }
 
     private fun str(len: Int): String {
-        if (pos + len > buf.size) MsgpackCodec.fail("frame truncated inside a string of $len bytes")
+        if (len > buf.size - pos) MsgpackCodec.fail("frame truncated inside a string of $len bytes")
         val text = buf.decodeToString(pos, pos + len)
         pos += len
         return text

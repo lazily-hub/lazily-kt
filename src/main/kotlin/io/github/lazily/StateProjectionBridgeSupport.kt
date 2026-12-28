@@ -59,7 +59,7 @@ object StateProjectionBridgeSupport {
 
     fun projectionSummary(json: String): ProjectionSummary? =
         try {
-            val root = Json.parseToJsonElement(json).jsonObject
+            val root = JsonTree.parse(Json, json).jsonObject
             val route = root["route"]?.jsonObject
             val transport = root["transport"]?.jsonObject
             val proof = root["proof"]?.jsonObject

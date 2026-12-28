@@ -34,7 +34,7 @@ sealed interface ClientMessage {
     fun toJson(): JsonObject
 
     /** Encode to a wire JSON string. */
-    fun toJsonString(): String = signalingJson.encodeToString(JsonElement.serializer(), toJson())
+    fun toJsonString(): String = JsonTree.encode(signalingJson, toJson())
 
     /** Join the session as [peer], optionally advertising [capabilities]. */
     data class Join(
@@ -143,7 +143,7 @@ sealed interface ClientMessage {
             }
         }
 
-        fun fromJsonString(text: String): ClientMessage = fromJson(signalingJson.parseToJsonElement(text))
+        fun fromJsonString(text: String): ClientMessage = fromJson(JsonTree.parse(signalingJson, text))
     }
 }
 
@@ -155,7 +155,7 @@ sealed interface ClientMessage {
 sealed interface ServerMessage {
     fun toJson(): JsonObject
 
-    fun toJsonString(): String = signalingJson.encodeToString(JsonElement.serializer(), toJson())
+    fun toJsonString(): String = JsonTree.encode(signalingJson, toJson())
 
     /** Sent on join: this peer's id and the current roster (excluding self). */
     data class Welcome(
@@ -304,7 +304,7 @@ sealed interface ServerMessage {
             }
         }
 
-        fun fromJsonString(text: String): ServerMessage = fromJson(signalingJson.parseToJsonElement(text))
+        fun fromJsonString(text: String): ServerMessage = fromJson(JsonTree.parse(signalingJson, text))
     }
 }
 

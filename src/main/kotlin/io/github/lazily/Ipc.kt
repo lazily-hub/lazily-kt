@@ -626,12 +626,13 @@ sealed interface IpcMessage {
 
         fun ofOutboxAck(ack: OutboxAck): IpcMessage = OutboxAckMessage(ack)
 
-        fun decodeJson(data: ByteArray): IpcMessage = fromJson(ipcJson.parseToJsonElement(data.decodeToString()))
+        fun decodeJson(data: ByteArray): IpcMessage = fromJson(JsonTree.parse(ipcJson, data.decodeToString()))
 
-        fun decodeJson(data: String): IpcMessage = fromJson(ipcJson.parseToJsonElement(data))
+        fun decodeJson(data: String): IpcMessage = fromJson(JsonTree.parse(ipcJson, data))
 
         fun fromJson(element: JsonElement): IpcMessage {
-            val obj = element.asObject("IpcMessage")
+            // No frame nests this deep, but the decoders quote what they refuse.
+            val obj = JsonTree.elideDeep(element).asObject("IpcMessage")
             require(obj.size == 1) { "IpcMessage must be externally tagged" }
             val (tag, body) = obj.entries.single()
             return when (tag) {

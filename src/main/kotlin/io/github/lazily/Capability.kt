@@ -157,7 +157,7 @@ data class CapabilityHandshake(
         /** Decodes and structurally validates the standalone frame. */
         fun decodeJson(encoded: String): CapabilityHandshake {
             val root =
-                capabilityJson.parseToJsonElement(encoded) as? JsonObject
+                JsonTree.parse(capabilityJson, encoded) as? JsonObject
                     ?: error("CapabilityHandshake must be a JSON object")
             require(root.keys == fieldNames) {
                 "CapabilityHandshake fields differ: expected ${fieldNames.sorted()}, got ${root.keys.sorted()}"
