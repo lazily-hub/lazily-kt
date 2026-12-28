@@ -10,7 +10,6 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 
 private val capabilityJson = Json { prettyPrint = false }
@@ -230,7 +229,7 @@ private fun JsonObject.requiredString(
 }
 
 private fun JsonObject.requiredNonNegativeLong(name: String): Long {
-    val value = required(name).jsonPrimitive.long
+    val value = required(name).jsonPrimitive.exactLong()
     require(value >= 0) { "$name must be a non-negative integer" }
     return value
 }

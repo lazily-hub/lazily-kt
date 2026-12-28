@@ -9,12 +9,11 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 
 private val signalingJson = Json { prettyPrint = false }
 
-private fun JsonObject.peerField(name: String): PeerId = (this[name] ?: error("missing required field: $name")).jsonPrimitive.long
+private fun JsonObject.peerField(name: String): PeerId = (this[name] ?: error("missing required field: $name")).jsonPrimitive.exactLong()
 
 private fun JsonObject.strField(name: String): String = (this[name] ?: error("missing required field: $name")).jsonPrimitive.content
 
@@ -269,7 +268,7 @@ sealed interface ServerMessage {
                     obj.requireOnly("type", "peer", "peers")
                     Welcome(
                         peer = obj.peerField("peer"),
-                        peers = obj["peers"]!!.jsonArray.map { it.jsonPrimitive.long },
+                        peers = obj["peers"]!!.jsonArray.map { it.jsonPrimitive.exactLong() },
                     )
                 }
                 "peer-joined" -> {

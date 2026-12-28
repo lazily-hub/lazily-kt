@@ -11,7 +11,6 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 
 typealias NodeId = Long
@@ -82,7 +81,7 @@ private fun JsonElement.asArray(name: String): JsonArray =
 private fun JsonObject.required(name: String): JsonElement =
     this[name] ?: throw IpcDecodeException.Malformed("missing required field: $name")
 
-private fun JsonObject.longField(name: String): Long = required(name).jsonPrimitive.long
+private fun JsonObject.longField(name: String): Long = required(name).jsonPrimitive.exactLong()
 
 private val decimalDigits = Regex("[0-9]+")
 
@@ -391,7 +390,7 @@ data class Snapshot(
                 epoch = obj.longField("epoch"),
                 nodes = obj.required("nodes").jsonArray.map { NodeSnapshot.fromJson(it) },
                 edges = obj.required("edges").jsonArray.map { EdgeSnapshot.fromJson(it) },
-                roots = obj.required("roots").jsonArray.map { it.jsonPrimitive.long },
+                roots = obj.required("roots").jsonArray.map { it.jsonPrimitive.exactLong() },
             )
         }
     }
@@ -542,7 +541,7 @@ data class CrdtSync(
                     .map { entry ->
                         val pair = entry.asArray("frontier entry")
                         require(pair.size == 2) { "frontier entry must be a [peer, stamp] pair" }
-                        pair[0].jsonPrimitive.long to WireStamp.fromJson(pair[1])
+                        pair[0].jsonPrimitive.exactLong() to WireStamp.fromJson(pair[1])
                     },
                 ops = obj.required("ops").asArray("ops").map { CrdtOp.fromJson(it) },
             )

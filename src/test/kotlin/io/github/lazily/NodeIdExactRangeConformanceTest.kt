@@ -22,10 +22,9 @@ import kotlin.test.assertTrue
  * lazily-kt's [NodeId] is a `Long`, so its exact range is `[0, 2^63)` — narrower
  * than the u64 wire type. That is conforming: the clause does not require a
  * binding to widen, only to refuse rather than substitute. The refusal comes
- * from `JsonPrimitive.long`, which re-parses the literal TEXT rather than a
- * pre-parsed double, so it throws instead of rounding — a property that was
- * true by inheritance from kotlinx.serialization and held in place by nothing
- * until this runner.
+ * from [exactLong], which parses the literal TEXT rather than a pre-parsed
+ * double, so it throws instead of rounding. `JsonPrimitive.long` would not do:
+ * it wraps at 2^64, which this fixture does not reach (see [WireIntegerRangeTest]).
  *
  * The fixture carries its wire frames as raw text (json) and hex (msgpack) and
  * its expected identifier as a decimal STRING. The JVM would not round a bare
@@ -90,9 +89,9 @@ class NodeIdExactRangeConformanceTest {
                 else -> error("unknown codec: $codec")
             }
         } catch (e: NumberFormatException) {
-            // kotlinx.serialization's `JsonPrimitive.long` re-parses the LITERAL
-            // TEXT, so an over-range identifier throws here rather than arriving
-            // as a rounded double. That is the json half of the refusal.
+            // [exactLong] parses the LITERAL TEXT, so an over-range identifier
+            // throws here rather than arriving as a rounded double. That is the
+            // json half of the refusal.
             null
         } catch (e: MsgpackCodecException) {
             // A frame the msgpack reader cannot read at all. An over-range `uint 64`

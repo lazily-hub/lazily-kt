@@ -11,7 +11,6 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 
 /**
@@ -37,7 +36,7 @@ private fun JsonObject.commandRequired(name: String): JsonElement = this[name] ?
 
 private fun JsonObject.commandString(name: String): String = commandRequired(name).jsonPrimitive.content
 
-private fun JsonObject.commandLong(name: String): Long = commandRequired(name).jsonPrimitive.long
+private fun JsonObject.commandLong(name: String): Long = commandRequired(name).jsonPrimitive.exactLong()
 
 private fun JsonObject.commandBool(name: String): Boolean = commandRequired(name).jsonPrimitive.boolean
 

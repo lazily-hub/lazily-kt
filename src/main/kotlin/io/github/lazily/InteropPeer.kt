@@ -14,7 +14,6 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 import java.io.PrintWriter
 
@@ -351,7 +350,7 @@ private fun JsonObject.required(name: String): JsonElement = this[name] ?: error
 
 private fun JsonObject.string(name: String): String? = this[name]?.jsonPrimitive?.contentOrNull
 
-private fun JsonObject.long(name: String): Long = required(name).jsonPrimitive.long
+private fun JsonObject.long(name: String): Long = required(name).jsonPrimitive.exactLong()
 
 private fun JsonObject.ulong(name: String): ULong = required(name).jsonPrimitive.content.toULong()
 
@@ -444,6 +443,9 @@ private fun selfCheck() {
             },
         )
     check(hello["ok"]?.jsonPrimitive?.content == "true")
+    // 2^64 + 1 is 1 modulo 2^64, and 1 is the supported version.
+    val wrapped = controlJson.parseToJsonElement("""{"cmd":"hello","peer":1,"protocol_version":18446744073709551617}""")
+    check(runCatching { InteropPeer().handle(wrapped.jsonObject) }.isFailure)
     val advertised =
         hello
             .required("features")

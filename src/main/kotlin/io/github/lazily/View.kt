@@ -8,7 +8,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.longOrNull
 
 /**
  * Host-neutral view compute document. A signal is a [Source], each standing
@@ -147,9 +146,7 @@ internal class View private constructor(
                 value.isString -> ViewValue.Str(value.content)
                 value.content == "true" || value.content == "false" ->
                     ViewValue.Bool(value.booleanOrNull ?: error("value must be null, boolean, integer, or string"))
-                value.longOrNull != null && '.' !in value.content && 'e' !in value.content && 'E' !in value.content ->
-                    ViewValue.Int(value.longOrNull!!)
-                else -> error("value must be null, boolean, integer, or string")
+                else -> ViewValue.Int(value.exactLongOrNull() ?: error("value must be null, boolean, integer, or string"))
             }
             else -> error("value must be null, boolean, integer, or string")
         }
