@@ -227,21 +227,37 @@ class LwwRegister<V>(
         return changed
     }
 
+    /** Merge another replica's register; returns whether the value changed. */
+    fun merge(other: LwwRegister<V>): Boolean {
+        val theirs = other.stamp ?: return false
+
+        @Suppress("UNCHECKED_CAST")
+        return merge(other.current as V, theirs)
+    }
+
     /** Encode the current value to inline wire bytes (for emitting a local [CrdtOp]). */
     fun encode(value: V): ByteArray = codec.encode(value)
 }
 
 /**
- * Multi-value register: concurrent writes (incomparable stamps) are surfaced as
- * a set of values; a strictly-newer stamp dominates (clears) earlier values.
- * The converged [value] is the single resolved value, or `null` while two or
- * more concurrent writes are in conflict (an application resolves it with a
- * fresh write that causally supersedes the set).
+ * Multi-value register: concurrent writes are surfaced as a set of values; a
+ * write that supersedes them clears them. The converged [value] is the single
+ * resolved value, or `null` while two or more concurrent writes are in conflict
+ * (an application resolves it with a fresh write that supersedes the set).
+ *
+ * Replicas that exchange whole registers ([merge] with another register) know
+ * exactly which writes the other side had seen. A single write received as
+ * `(value, stamp)` does not say what its author had seen, so there a greater
+ * `(wall_time, logical)` counts as having seen the smaller one.
  */
 class MvRegister<V>(
     private val codec: CrdtCodec<V>,
 ) : CrdtRegister<V>() {
     private val entries: MutableMap<WireStamp, V> = LinkedHashMap()
+
+    // The latest write seen per peer. One that is seen but not in [entries] has
+    // been superseded, and must not come back from a replica that still holds it.
+    private val seen = StampFrontier()
 
     override fun value(): V? = if (entries.size == 1) entries.values.first() else null
 
@@ -254,19 +270,47 @@ class MvRegister<V>(
         value: V,
         stamp: WireStamp,
     ): Boolean {
-        // Drop entries this stamp causally dominates (wall/logical only — the
-        // peer tiebreak would wrongly merge concurrent same-clock writes);
-        // keep concurrent ones so they surface as a multi-value set.
-        val dominated = entries.keys.filter { stamp.dominates(it) }
-        var changed = false
-        for (d in dominated) if (entries.remove(d) != null) changed = true
-        val prev = entries[stamp]
-        if (prev != value) {
-            entries[stamp] = value
-            changed = true
-        }
-        return changed
+        if (!seen.observe(stamp.peer, stamp)) return false // known, or older than one that is
+        // Wall/logical only — the peer tiebreak would wrongly merge concurrent
+        // same-clock writes; they surface as a multi-value set.
+        if (entries.keys.any { it.dominates(stamp) }) return false
+        val before = values()
+        entries.keys.removeAll { stamp.dominates(it) }
+        entries[stamp] = value
+        return values() != before
     }
+
+    /**
+     * A local write, which supersedes every value this replica holds. [stamp]
+     * must be later than the previous one of its peer, as [CrdtClock.tick] gives.
+     * @return `true` if the value set changed.
+     */
+    fun set(
+        value: V,
+        stamp: WireStamp,
+    ): Boolean {
+        require(seen.observe(stamp.peer, stamp)) { "peer ${stamp.peer} already wrote at or after $stamp" }
+        val before = values()
+        entries.clear()
+        entries[stamp] = value
+        return values() != before
+    }
+
+    /**
+     * Merge another replica's register: a value stays unless the side that lacks
+     * it has seen it, and so has superseded it. Returns whether the value set
+     * changed.
+     */
+    fun merge(other: MvRegister<V>): Boolean {
+        val before = values()
+        val theirs = other.entries.filter { (stamp, _) -> stamp in entries || !seen.covers(stamp) }
+        entries.keys.removeAll { it !in other.entries && other.seen.covers(it) }
+        entries.putAll(theirs)
+        seen.merge(other.seen)
+        return values() != before
+    }
+
+    private fun StampFrontier.covers(stamp: WireStamp): Boolean = of(stamp.peer)?.let { stamp.isAtOrBefore(it) } ?: false
 
     fun encode(value: V): ByteArray = codec.encode(value)
 }
@@ -303,7 +347,8 @@ class PnCounter : CrdtRegister<Long>() {
 
     /**
      * Merge a remote `(value, peer)` observation. [value] encodes the peer's
-     * full `(p, n)` state as a packed long (high 32 = p, low 32 = n).
+     * full `(p, n)` state as a packed long (high 32 = p, low 32 = n). Returns
+     * whether the value changed.
      */
     fun mergeRemote(
         peer: PeerId,
@@ -311,16 +356,18 @@ class PnCounter : CrdtRegister<Long>() {
     ): Boolean {
         val rp = (packedState ushr 32).toInt().toLong() and 0xffffffffL
         val rn = packedState.toInt().toLong() and 0xffffffffL
-        var changed = false
-        if (rp > p.getOrDefault(peer, 0L)) {
-            p[peer] = rp
-            changed = true
-        }
-        if (rn > n.getOrDefault(peer, 0L)) {
-            n[peer] = rn
-            changed = true
-        }
-        return changed
+        val before = value()
+        p.merge(peer, rp) { a, b -> maxOf(a, b) }
+        n.merge(peer, rn) { a, b -> maxOf(a, b) }
+        return value() != before
+    }
+
+    /** Merge another replica's counter by per-peer `max`; returns whether the value changed. */
+    fun merge(other: PnCounter): Boolean {
+        val before = value()
+        for ((peer, tally) in other.p) p.merge(peer, tally) { a, b -> maxOf(a, b) }
+        for ((peer, tally) in other.n) n.merge(peer, tally) { a, b -> maxOf(a, b) }
+        return value() != before
     }
 
     override fun merge(

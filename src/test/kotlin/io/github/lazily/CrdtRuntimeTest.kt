@@ -144,6 +144,42 @@ class CrdtRuntimeTest {
     }
 
     @Test
+    fun `a superseded mv write does not come back`() {
+        val a = MvRegister(CrdtCodec.string)
+        val b = MvRegister(CrdtCodec.string)
+        assertTrue(a.set("A", WireStamp(10, 0, 1)))
+        assertTrue(b.merge(a))
+        // b has seen A, although its clock is behind.
+        assertTrue(b.set("B", WireStamp(5, 0, 2)))
+        assertFalse(b.merge(a), "A is superseded")
+        assertTrue(a.merge(b))
+        assertEquals(setOf("B"), a.values())
+        assertFalse(a.merge(b))
+
+        // Delivered as single writes, the older one last.
+        val c = MvRegister(CrdtCodec.string)
+        assertTrue(c.merge("new", WireStamp(20, 0, 1)))
+        assertFalse(c.merge("old", WireStamp(10, 0, 1)))
+        assertFalse(c.merge("old elsewhere", WireStamp(10, 0, 2)))
+        assertEquals("new", c.value())
+    }
+
+    @Test
+    fun `a pn counter merge that leaves the value alone reports no change`() {
+        val a = PnCounter()
+        val b = PnCounter()
+        b.increment(peer = 2)
+        b.decrement(peer = 2)
+        assertFalse(a.mergeRemote(peer = 2, packedState = b.packLocal(peer = 2)))
+        b.increment(peer = 2)
+        b.decrement(peer = 3)
+        assertFalse(a.merge(b))
+        b.increment(peer = 3)
+        assertTrue(a.merge(b), "the earlier merges were kept")
+        assertEquals(1L, a.value())
+    }
+
+    @Test
     fun `pn counter converges via per-peer max merge`() {
         val a = PnCounter()
         val b = PnCounter()

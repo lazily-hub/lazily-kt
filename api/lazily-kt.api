@@ -4528,6 +4528,7 @@ public final class io/github/lazily/LwwRegister : io/github/lazily/CrdtRegister 
 	public fun <init> (Lio/github/lazily/CrdtCodec;)V
 	public final fun encode (Ljava/lang/Object;)[B
 	public fun lastStamp ()Lio/github/lazily/WireStamp;
+	public final fun merge (Lio/github/lazily/LwwRegister;)Z
 	public fun merge (Ljava/lang/Object;Lio/github/lazily/WireStamp;)Z
 	public fun value ()Ljava/lang/Object;
 }
@@ -4675,7 +4676,9 @@ public final class io/github/lazily/MvRegister : io/github/lazily/CrdtRegister {
 	public fun <init> (Lio/github/lazily/CrdtCodec;)V
 	public final fun encode (Ljava/lang/Object;)[B
 	public fun lastStamp ()Lio/github/lazily/WireStamp;
+	public final fun merge (Lio/github/lazily/MvRegister;)Z
 	public fun merge (Ljava/lang/Object;Lio/github/lazily/WireStamp;)Z
+	public final fun set (Ljava/lang/Object;Lio/github/lazily/WireStamp;)Z
 	public fun value ()Ljava/lang/Object;
 	public final fun values ()Ljava/util/Set;
 }
@@ -5025,6 +5028,7 @@ public final class io/github/lazily/PnCounter : io/github/lazily/CrdtRegister {
 	public static synthetic fun increment$default (Lio/github/lazily/PnCounter;JJILjava/lang/Object;)V
 	public fun lastStamp ()Lio/github/lazily/WireStamp;
 	public fun merge (JLio/github/lazily/WireStamp;)Z
+	public final fun merge (Lio/github/lazily/PnCounter;)Z
 	public synthetic fun merge (Ljava/lang/Object;Lio/github/lazily/WireStamp;)Z
 	public final fun mergeRemote (JJ)Z
 	public final fun packLocal (J)J

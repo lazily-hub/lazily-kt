@@ -917,11 +917,6 @@ KNOWN_UNCOVERED=(
   # which is exactly what should happen to a gap that has been closed. `replay` is a
   # REQUIRED_AREA below for the same reason `codec` is: the replay exists, so
   # deleting the runner must turn something red.
-  #
-  # Register CRDTs (LWW / MV / PnCounter + the CellCrdt projection bit) are
-  # implemented here, but this binding has no canonical replay for the new
-  # registers corpus yet; the Registers coverage row is `~` until it does.
-  "collections/registers_convergence.json"
   # The four FIFO-stream egress fixtures were excused here while Kotlin had no
   # EgressCore. They are now REPLAYED against all three flavors (#lzegress,
   # EgressCore.kt + Egress.kt + EgressFamilyConformanceTest.kt), and
