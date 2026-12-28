@@ -105,7 +105,7 @@ internal class View private constructor(
             }
             for ((key, expr) in exprDocs) {
                 try {
-                    evalExpr(expr, ::readBare, null, false)
+                    evalArg(expr, ::readBare, null)
                 } catch (err: IllegalStateException) {
                     error("$key: ${err.message}")
                 }
@@ -114,7 +114,7 @@ internal class View private constructor(
             for ((key, expr) in exprDocs) {
                 exprs[key] = ctx.computed {
                     val cx = this
-                    evalExpr(expr, { sid -> cx.get(sources[sid] ?: error("unknown signal `$sid`")) }, null, false)
+                    evalArg(expr, { sid -> cx.get(sources[sid] ?: error("unknown signal `$sid`")) }, null)
                 }
             }
             val chart = if (hasChart) StateChart(ctx, ChartDef.fromJson(chartEl!!)) else null
@@ -189,7 +189,7 @@ internal class View private constructor(
                 return JsonObject(mapOf("op" to JsonPrimitive("lit"), "args" to JsonArray(listOf(value))))
             }
             if (value is JsonObject) {
-                validateExpr(value, signals, false)
+                validateArg(value, signals, false)
                 return value
             }
             error("text must be a string or an expression")
@@ -200,13 +200,24 @@ internal class View private constructor(
                 return JsonObject(mapOf("op" to JsonPrimitive("lit"), "args" to JsonArray(listOf(value))))
             }
             if (value is JsonObject) {
-                validateExpr(value, signals, false)
+                validateArg(value, signals, false)
                 return value
             }
             error("$field must be a boolean or an expression")
         }
 
-        private fun validateEffect(effect: JsonElement, signals: Set<String>, hasChart: Boolean) {
+        // How deep effects, expressions and children nest is up to the document,
+        // so every walk below keeps its own stack.
+
+        private fun validateEffect(root: JsonElement, signals: Set<String>, hasChart: Boolean) {
+            val pending = arrayListOf(root)
+            while (pending.isNotEmpty()) {
+                pending.addAll(validateOneEffect(pending.removeAt(pending.lastIndex), signals, hasChart).asReversed())
+            }
+        }
+
+        /** Checks [effect] itself; returns the effects it contains. */
+        private fun validateOneEffect(effect: JsonElement, signals: Set<String>, hasChart: Boolean): List<JsonElement> {
             val obj = obj(effect, "effect")
             allow(obj, "effect", "op", "args")
             val op = str(obj["op"], "effect op")
@@ -227,16 +238,26 @@ internal class View private constructor(
                 }
                 "batch" -> {
                     if (args.isEmpty()) error("batch takes one or more effects")
-                    args.forEach { validateEffect(it, signals, hasChart) }
+                    return args
+                }
+            }
+            return emptyList()
+        }
+
+        private fun validateArg(value: JsonElement, signals: Set<String>, inEffect: Boolean) {
+            val pending = arrayListOf(value)
+            while (pending.isNotEmpty()) {
+                val next = pending.removeAt(pending.lastIndex)
+                if (next is JsonObject) {
+                    pending.addAll(validateOneExpr(next, signals, inEffect).asReversed())
+                } else {
+                    literal(next)
                 }
             }
         }
 
-        private fun validateArg(value: JsonElement, signals: Set<String>, inEffect: Boolean) {
-            if (value is JsonObject) validateExpr(value, signals, inEffect) else literal(value)
-        }
-
-        private fun validateExpr(expr: JsonElement, signals: Set<String>, inEffect: Boolean) {
+        /** Checks [expr] itself; returns the arguments still to be checked. */
+        private fun validateOneExpr(expr: JsonObject, signals: Set<String>, inEffect: Boolean): List<JsonElement> {
             val obj = obj(expr, "expression")
             allow(obj, "expression", "op", "args")
             val op = str(obj["op"], "expression op")
@@ -252,24 +273,25 @@ internal class View private constructor(
                     val sid = str(args[0], "ref")
                     if (sid !in signals) error("unknown signal `$sid`")
                 }
-                "call" -> validateCall(args, signals, inEffect)
+                "call" -> return validateCall(args, inEffect)
                 "if" -> {
                     if (args.size != 3) error("if takes three arguments")
-                    args.forEach { validateArg(it, signals, inEffect) }
+                    return args
                 }
                 "eq" -> {
                     if (args.size != 2) error("eq takes two arguments")
-                    args.forEach { validateArg(it, signals, inEffect) }
+                    return args
                 }
-                "concat" -> args.forEach { validateArg(it, signals, inEffect) }
+                "concat" -> return args
                 "trim" -> {
                     if (args.size != 1) error("trim takes one value")
-                    validateArg(args[0], signals, inEffect)
+                    return args
                 }
             }
+            return emptyList()
         }
 
-        private fun validateCall(args: JsonArray, signals: Set<String>, inEffect: Boolean) {
+        private fun validateCall(args: JsonArray, inEffect: Boolean): List<JsonElement> {
             if (args.isEmpty()) error("call takes a name")
             val name = str(args[0], "call")
             if (name !in calls) error("unknown call `$name`")
@@ -283,97 +305,130 @@ internal class View private constructor(
                 "add" -> if (rest.size < 2) error("add takes two or more integers")
                 "len" -> if (rest.size != 1) error("len takes one string")
             }
-            if (name != "event") rest.forEach { validateArg(it, signals, inEffect) }
+            return rest
         }
 
         private fun checkTree(root: String, nodes: Map<String, Node>) {
-            val stack = HashSet<String>()
+            // The nodes from the root to here, each with the children still to visit.
+            val path = ArrayList<Pair<String, Iterator<String>>>()
+            val onPath = HashSet<String>()
             val done = HashSet<String>()
-            fun walk(id: String) {
-                if (id in stack) error("children cycle at `$id`")
+
+            fun enter(id: String) {
+                if (id in onPath) error("children cycle at `$id`")
                 if (id in done) error("node `$id` has more than one parent")
-                stack += id
-                for (child in nodes.getValue(id).children) {
-                    if (child !in nodes) error("children name unknown node `$child`")
-                    walk(child)
-                }
-                stack -= id
-                done += id
+                onPath += id
+                path += id to nodes.getValue(id).children.iterator()
             }
-            walk(root)
+            enter(root)
+            while (path.isNotEmpty()) {
+                val (id, children) = path.last()
+                if (children.hasNext()) {
+                    val child = children.next()
+                    if (child !in nodes) error("children name unknown node `$child`")
+                    enter(child)
+                } else {
+                    path.removeAt(path.lastIndex)
+                    onPath -= id
+                    done += id
+                }
+            }
             if (done.size != nodes.size) error("a node is not reachable from root")
         }
 
-        private fun evalExpr(
-            expr: JsonElement,
-            read: (String) -> ViewValue,
-            payload: ViewValue?,
-            inEffect: Boolean,
-        ): ViewValue {
-            val obj = expr.jsonObject
-            val op = (obj["op"] as JsonPrimitive).content
-            val args = obj["args"] as JsonArray
-            return when (op) {
-                "lit" -> literal(args[0])
-                "ref" -> read((args[0] as JsonPrimitive).content)
-                "call" -> evalCall(args, read, payload, inEffect)
-                "if" -> {
-                    val cond = evalArg(args[0], read, payload, inEffect)
-                    if (cond !is ViewValue.Bool) error("if condition must be a boolean")
-                    evalArg(if (cond.v) args[1] else args[2], read, payload, inEffect)
-                }
-                "eq" -> {
-                    val left = evalArg(args[0], read, payload, inEffect)
-                    val right = evalArg(args[1], read, payload, inEffect)
-                    ViewValue.Bool(left == right)
-                }
-                "concat" -> ViewValue.Str(args.joinToString("") { stringify(evalArg(it, read, payload, inEffect)) })
-                "trim" -> ViewValue.Str(stringify(evalArg(args[0], read, payload, inEffect)).trim())
-                else -> error("unknown expression op `$op`")
-            }
-        }
+        /** An operator whose operands are being evaluated, left to right. */
+        private class Pending(
+            val op: String,
+            val args: List<JsonElement>,
+        ) {
+            private var next = 0
+            private var held: ViewValue = ViewValue.Null
+            private var sum = 0L
+            private val text = StringBuilder()
 
-        private fun evalCall(
-            args: JsonArray,
-            read: (String) -> ViewValue,
-            payload: ViewValue?,
-            inEffect: Boolean,
-        ): ViewValue {
-            val name = (args[0] as JsonPrimitive).content
-            val rest = args.drop(1)
-            return when (name) {
-                "event" -> payload ?: error("event is illegal outside an effect")
-                "not" -> {
-                    val value = evalArg(rest[0], read, payload, inEffect)
-                    if (value !is ViewValue.Bool) error("not expects a boolean")
-                    ViewValue.Bool(!value.v)
-                }
-                "add" -> {
-                    var sum = 0L
-                    for (arg in rest) {
-                        val value = evalArg(arg, read, payload, inEffect)
-                        if (value !is ViewValue.Int) error("add expects integers")
-                        val next = sum + value.n
-                        if ((value.n > 0 && next < sum) || (value.n < 0 && next > sum)) error("add overflow")
-                        sum = next
+            /** The operand to evaluate next, or `null` when [result] is ready. */
+            fun operand(): JsonElement? {
+                val at = next++
+                if (op != "if" || at == 0) return args.getOrNull(at)
+                return if (at == 1) args[if ((held as ViewValue.Bool).v) 1 else 2] else null
+            }
+
+            /** Take the value of the operand [operand] returned last. */
+            fun accept(value: ViewValue) {
+                when (op) {
+                    "if" -> if (next == 1 && value !is ViewValue.Bool) error("if condition must be a boolean")
+                    "eq" -> if (next == 2) {
+                        held = ViewValue.Bool(held == value)
+                        return
                     }
-                    ViewValue.Int(sum)
+                    "concat" -> text.append(stringify(value))
+                    "not" -> if (value !is ViewValue.Bool) error("not expects a boolean")
+                    "add" -> {
+                        if (value !is ViewValue.Int) error("add expects integers")
+                        val total = sum + value.n
+                        if ((value.n > 0 && total < sum) || (value.n < 0 && total > sum)) error("add overflow")
+                        sum = total
+                    }
+                    "len" -> if (value !is ViewValue.Str) error("len expects a string")
                 }
-                "len" -> {
-                    val value = evalArg(rest[0], read, payload, inEffect)
-                    if (value !is ViewValue.Str) error("len expects a string")
-                    ViewValue.Int(value.v.codePointCount(0, value.v.length).toLong())
-                }
-                else -> error("unknown call `$name`")
+                held = value
+            }
+
+            fun result(): ViewValue = when (op) {
+                "concat" -> ViewValue.Str(text.toString())
+                "trim" -> ViewValue.Str(stringify(held).trim())
+                "not" -> ViewValue.Bool(!(held as ViewValue.Bool).v)
+                "add" -> ViewValue.Int(sum)
+                "len" -> (held as ViewValue.Str).v.let { ViewValue.Int(it.codePointCount(0, it.length).toLong()) }
+                else -> held
             }
         }
 
         private fun evalArg(
+            root: JsonElement,
+            read: (String) -> ViewValue,
+            payload: ViewValue?,
+        ): ViewValue {
+            val pending = ArrayList<Pending>()
+            var current = root
+            while (true) {
+                // `null`: an operator, now pending on its operands.
+                var value = evalLeaf(current, read, payload, pending)
+                while (true) {
+                    val top = pending.lastOrNull() ?: return value!!
+                    if (value != null) top.accept(value)
+                    val operand = top.operand()
+                    if (operand != null) {
+                        current = operand
+                        break
+                    }
+                    pending.removeAt(pending.lastIndex)
+                    value = top.result()
+                }
+            }
+        }
+
+        private fun evalLeaf(
             value: JsonElement,
             read: (String) -> ViewValue,
             payload: ViewValue?,
-            inEffect: Boolean,
-        ): ViewValue = if (value is JsonObject) evalExpr(value, read, payload, inEffect) else literal(value)
+            pending: MutableList<Pending>,
+        ): ViewValue? {
+            if (value !is JsonObject) return literal(value)
+            val op = (value["op"] as JsonPrimitive).content
+            val args = value["args"] as JsonArray
+            when (op) {
+                "lit" -> return literal(args[0])
+                "ref" -> return read((args[0] as JsonPrimitive).content)
+                "call" -> {
+                    val name = (args[0] as JsonPrimitive).content
+                    if (name == "event") return payload ?: error("event is illegal outside an effect")
+                    pending += Pending(name, args.drop(1))
+                }
+                else -> pending += Pending(op, args)
+            }
+            return null
+        }
 
         private fun stringify(value: ViewValue): String = when (value) {
             ViewValue.Null -> ""
@@ -389,7 +444,9 @@ internal class View private constructor(
 
     fun layoutJson(): List<Map<String, Any?>> {
         val out = ArrayList<Map<String, Any?>>()
-        fun walk(id: String) {
+        val pending = arrayListOf(root)
+        while (pending.isNotEmpty()) {
+            val id = pending.removeAt(pending.lastIndex)
             val node = nodes.getValue(id)
             out += mapOf(
                 "id" to id,
@@ -397,9 +454,8 @@ internal class View private constructor(
                 "children" to node.children,
                 "flow" to node.flow,
             )
-            node.children.forEach { walk(it) }
+            pending.addAll(node.children.asReversed())
         }
-        walk(root)
         return out
     }
 
@@ -421,7 +477,15 @@ internal class View private constructor(
         }
     }
 
-    private fun exec(effect: JsonElement, trace: MutableList<Map<String, Any?>>) {
+    private fun exec(root: JsonElement, trace: MutableList<Map<String, Any?>>) {
+        val pending = arrayListOf(root)
+        while (pending.isNotEmpty()) {
+            pending.addAll(execOne(pending.removeAt(pending.lastIndex), trace).asReversed())
+        }
+    }
+
+    /** Runs one effect; returns the effects a batch contains. */
+    private fun execOne(effect: JsonElement, trace: MutableList<Map<String, Any?>>): List<JsonElement> {
         val obj = effect.jsonObject
         val op = (obj["op"] as JsonPrimitive).content
         val args = obj["args"] as JsonArray
@@ -429,7 +493,7 @@ internal class View private constructor(
             "set" -> {
                 val sid = (args[0] as JsonPrimitive).content
                 val src = signals[sid] ?: error("unknown signal `$sid`")
-                val next = evalArg(args[1], { id -> ctx.get(signals[id] ?: error("unknown signal `$id`")) }, payload, true)
+                val next = evalArg(args[1], { id -> ctx.get(signals[id] ?: error("unknown signal `$id`")) }, payload)
                 src.set(ctx, next)
                 trace += mapOf("op" to "set", "signal" to sid, "value" to next.any())
             }
@@ -440,15 +504,16 @@ internal class View private constructor(
                 record["op"] = "send"
                 record["event"] = name
                 if (args.size == 2) {
-                    val sent = evalArg(args[1], { id -> ctx.get(signals[id] ?: error("unknown signal `$id`")) }, payload, true)
+                    val sent = evalArg(args[1], { id -> ctx.get(signals[id] ?: error("unknown signal `$id`")) }, payload)
                     record["payload"] = sent.any()
                 }
                 chart.send(ctx, name, emptyMap())
                 trace += record
             }
-            "batch" -> args.forEach { exec(it, trace) }
+            "batch" -> return args
             else -> error("unknown effect op `$op`")
         }
+        return emptyList()
     }
 }
 

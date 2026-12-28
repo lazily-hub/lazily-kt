@@ -169,7 +169,18 @@ class ChartDef internal constructor(
             val rootId = root ?: error("chart has no root (parent-less state)")
 
             val depths = HashMap<String, Int>()
-            computeDepth(states, rootId, 0, depths)
+            depths[rootId] = 0
+            val pending = arrayListOf(rootId)
+            while (pending.isNotEmpty()) {
+                val id = pending.removeAt(pending.lastIndex)
+                for (child in children[id].orEmpty()) {
+                    depths[child] = depths.getValue(id) + 1
+                    pending.add(child)
+                }
+            }
+            // Every parent is declared and only the root has none, so a state
+            // the walk missed has itself among its ancestors.
+            for (id in states.keys) check(id in depths) { "state $id: parents form a cycle" }
 
             return ChartDef(states, children, order, depths, rootId)
         }
@@ -196,6 +207,28 @@ class ChartDef internal constructor(
         val ancA = ancestorsInclusive(a).toHashSet()
         for (cid in ancestorsInclusive(b)) if (cid in ancA) return cid
         return root
+    }
+
+    /** The members of [config] that are proper descendants of [anc]; climbs each ancestor link once. */
+    internal fun properDescendants(
+        config: Set<String>,
+        anc: String,
+    ): TreeSet<String> {
+        val below = HashMap<String, Boolean>()
+        val out = TreeSet<String>()
+        val path = ArrayList<String>()
+        for (id in config) {
+            var cur: String? = id
+            while (cur != null && cur != anc && cur !in below) {
+                path.add(cur)
+                cur = states[cur]?.parent
+            }
+            val found = cur != null && (cur == anc || below.getValue(cur))
+            for (step in path) below[step] = found
+            path.clear()
+            if (id != anc && found) out.add(id)
+        }
+        return out
     }
 
     /** `true` iff [desc] is a proper descendant of [anc]. */
@@ -340,23 +373,12 @@ private fun parseTransition(raw: JsonElement): Transition =
                 internal =
                 raw["internal"]?.let { flag ->
                     (flag as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull
-                        ?: error("transition `internal` must be a boolean, got $flag")
+                        ?: error("transition `internal` must be a boolean, got ${JsonTree.elideDeep(flag)}")
                 } ?: false,
             )
         }
         else -> error("transition must be a string or object")
     }
-
-private fun computeDepth(
-    states: Map<String, StateDef>,
-    id: String,
-    current: Int,
-    out: MutableMap<String, Int>,
-) {
-    out[id] = current
-    val next = states.entries.filter { it.value.parent == id }.map { it.key }
-    for (child in next) computeDepth(states, child, current + 1, out)
-}
 
 // -- Reactive chart -----------------------------------------------------------
 
@@ -526,8 +548,7 @@ private fun engineComputeExitEnter(
     val lca = if (internal) source else def.lca(leaf, target)
 
     // Exit set: active proper-descendants of the lca.
-    val exitSet = TreeSet<String>()
-    for (s in config) if (def.isProperDescendant(s, lca)) exitSet.add(s)
+    val exitSet = def.properDescendants(config, lca)
 
     // Enter set.
     val enter = TreeSet<String>()
@@ -590,16 +611,23 @@ private fun enterSubtree(
     enter: TreeSet<String>,
     actions: MutableList<String>,
 ) {
-    enter.add(state)
-    actions.addAll(def.states.getValue(state).entry)
-    when (def.kind(state)) {
-        is Kind.Atomic, is Kind.Final, is Kind.History -> Unit
-        is Kind.Compound ->
-            def.states
-                .getValue(state)
-                .initial
-                ?.let { enterSubtree(def, it, enter, actions) }
-        is Kind.Parallel -> for (region in def.children[state] ?: emptyList()) enterSubtree(def, region, enter, actions)
+    // Document order, depth first. `initial` may name any declared state, so a
+    // descent longer than the chart has states is going round a cycle.
+    val pending = arrayListOf(state to 1)
+    while (pending.isNotEmpty()) {
+        val (id, level) = pending.removeAt(pending.lastIndex)
+        check(level <= def.states.size) { "initial states form a cycle at `$id`" }
+        enter.add(id)
+        actions.addAll(def.states.getValue(id).entry)
+        when (def.kind(id)) {
+            is Kind.Atomic, is Kind.Final, is Kind.History -> Unit
+            is Kind.Compound ->
+                def.states
+                    .getValue(id)
+                    .initial
+                    ?.let { pending.add(it to level + 1) }
+            is Kind.Parallel -> for (region in def.children[id].orEmpty().asReversed()) pending.add(region to level + 1)
+        }
     }
 }
 
@@ -636,9 +664,7 @@ private fun recordRegion(
         if (child != null) history[histChild] = Recording.Shallow(child)
     } else {
         // Deep: record every active state strictly below `region`.
-        val set = TreeSet<String>()
-        for (s in config) if (def.isProperDescendant(s, region)) set.add(s)
-        history[histChild] = Recording.Deep(set)
+        history[histChild] = Recording.Deep(def.properDescendants(config, region))
     }
 }
 

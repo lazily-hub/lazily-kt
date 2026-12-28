@@ -803,39 +803,93 @@ class Context : ComputeOps {
 
     // -- Internals: refresh / recompute (pull-based, glitch-free) ----------
 
-    private fun refreshSlot(id: Int): Boolean {
-        val node = nodes[id] as? Node.Slot ?: return false
-        // Fast path: clean cache hit. When the slot holds a value and is
-        // neither dirty nor force-recompute, no upstream value can have changed
-        // since the last compute — invalidation always sets dirty=true on
-        // dependents. The dependency-refresh walk, cycle guard, and dirty-flag
-        // clear are all unnecessary on this path (mirrors lazily-rs context.rs
-        // refresh_slot fast path).
-        if (node.hasValue && !node.dirty && !node.forceRecompute) return false
+    /** One slot being refreshed, and the frame of the dependent that pulled it. */
+    private class RefreshFrame(
+        val id: Int,
+        val node: Node.Slot,
+        val parent: RefreshFrame?,
+    ) {
+        /** Index of the dependency to look at next. */
+        var next: Int = 0
+        var dependencyChanged: Boolean = false
+    }
+
+    // Clean cache hit. When the slot holds a value and is neither dirty nor
+    // force-recompute, no upstream value can have changed since the last
+    // compute — invalidation always sets dirty=true on dependents. The
+    // dependency-refresh walk, cycle guard, and dirty-flag clear are all
+    // unnecessary then (mirrors lazily-rs context.rs refresh_slot fast path).
+    private fun isClean(node: Node.Slot): Boolean = node.hasValue && !node.dirty && !node.forceRecompute
+
+    /** Whether reading slot [id] would do any work. */
+    internal fun slotNeedsRefresh(id: Int): Boolean = (nodes[id] as? Node.Slot)?.let { !isClean(it) } ?: false
+
+    /** Whether slot [id] is subscribed to [dependencyId]. */
+    internal fun slotReads(
+        id: Int,
+        dependencyId: Int,
+    ): Boolean = (nodes[id] as? Node.Slot)?.let { dependencyId in it.dependencies } ?: false
+
+    /** The nodes slot [id] is subscribed to, in the order a refresh looks at them. */
+    internal fun slotDependencies(id: Int): List<Int> = (nodes[id] as? Node.Slot)?.dependencies?.toList().orEmpty()
+
+    private fun openRefresh(
+        id: Int,
+        node: Node.Slot,
+        parent: RefreshFrame?,
+    ): RefreshFrame {
         if (node.inProgress) {
             error("lazily: circular dependency detected at slot $id; a computed/memo slot depends on itself")
         }
         node.inProgress = true
+        return RefreshFrame(id, node, parent)
+    }
+
+    /**
+     * Bring slot [id] up to date, dependencies first; returns whether its value
+     * changed. The slots being refreshed are linked frames rather than nested
+     * calls, so a chain of any length refreshes on a constant stack.
+     */
+    private fun refreshSlot(id: Int): Boolean {
+        val target = nodes[id] as? Node.Slot ?: return false
+        if (isClean(target)) return false
+        var frame: RefreshFrame? = openRefresh(id, target, null)
         try {
-            var dependencyChanged = false
-            // #lzktdepslist: iterate the dependency list by index instead of
-            // copying it via toList(). Refreshing a dependency never mutates
-            // *this* node's dependency list (it clears the dep's own list), so
-            // an index view is stable here — saves an ArrayList + N boxed Ints.
-            val deps = node.dependencies
-            for (i in deps.indices) {
-                val dep = deps[i]
-                if (nodes[dep] is Node.Slot && refreshSlot(dep)) dependencyChanged = true
+            while (true) {
+                val current = frame!!
+                val node = current.node
+                // #lzktdepslist: iterate the dependency list by index instead of
+                // copying it via toList(). Refreshing a dependency never mutates
+                // *this* node's dependency list (it clears the dep's own list), so
+                // an index view is stable here — saves an ArrayList + N boxed Ints.
+                val deps = node.dependencies
+                var pulled: RefreshFrame? = null
+                while (pulled == null && current.next < deps.size) {
+                    val dep = deps[current.next++]
+                    val depNode = nodes[dep] as? Node.Slot ?: continue
+                    if (!isClean(depNode)) pulled = openRefresh(dep, depNode, current)
+                }
+                if (pulled != null) {
+                    frame = pulled
+                    continue
+                }
+                val changed =
+                    if (!node.hasValue || node.forceRecompute || current.dependencyChanged) {
+                        recomputeSlotNow(current.id, node)
+                    } else {
+                        node.dirty = false
+                        node.forceRecompute = false
+                        false
+                    }
+                node.inProgress = false
+                frame = current.parent ?: return changed
+                if (changed) frame.dependencyChanged = true
             }
-            val needsRecompute = !node.hasValue || node.forceRecompute || dependencyChanged
-            if (!needsRecompute) {
-                node.dirty = false
-                node.forceRecompute = false
-                return false
-            }
-            return recomputeSlotNow(id, node)
         } finally {
-            node.inProgress = false
+            while (frame != null) {
+                frame.node.inProgress = false
+                frame = frame.parent
+            }
         }
     }
 
