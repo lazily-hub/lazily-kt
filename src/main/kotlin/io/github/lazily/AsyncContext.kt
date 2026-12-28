@@ -3,6 +3,7 @@ package io.github.lazily
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -12,6 +13,7 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -218,7 +220,7 @@ class AsyncContext(
                     nodes.filterIsInstance<AsyncNode.Effect>().mapNotNull { it.runJob }
                 }
             val queued = locked { pendingEffects.isNotEmpty() }
-            if (!queued && jobs.none { it.isActive }) return
+            if (!queued && jobs.all { it.isCompleted }) return
             for (job in jobs) {
                 try {
                     job.join()
@@ -389,17 +391,25 @@ class AsyncContext(
                     val slot = nodes[slotId] as? AsyncNode.Slot ?: return null
                     if (slot.state is SlotState.Resolved) return slot.value
                     val compute = slot.syncCompute ?: return null
-                    compute to slot.revision
+                    compute to AsyncRun(slotId, slot, slot.revision)
                 }
-            val dependencies = LinkedHashSet<Int>()
-            val value = pending.first(AsyncComputeContext(this, slotId, dependencies, depth + 1, known))
+            val run = pending.second
+            val value =
+                try {
+                    pending.first(AsyncComputeContext(this, run, depth + 1, known))
+                } catch (thrown: Throwable) {
+                    // What it read stays registered: a write there can end the failure.
+                    locked { run.finished = true }
+                    throw thrown
+                }
             known = null
             val published =
                 locked {
-                    val slot = nodes[slotId] as? AsyncNode.Slot ?: return null
+                    val current = finishLocked(run)
+                    val slot = nodes.getOrNull(slotId) as? AsyncNode.Slot
+                    if (slot == null || slot !== run.node) return null
                     if (slot.state is SlotState.Resolved) return@locked slot.value
-                    if (slot.revision != pending.second) return@locked RETRY_SYNC_COMPUTE
-                    updateDependenciesLocked(slotId, dependencies)
+                    if (!current) return@locked RETRY_SYNC_COMPUTE
                     slot.value = value
                     slot.state = SlotState.Resolved
                     value
@@ -521,14 +531,15 @@ class AsyncContext(
             return slot.inFlight ?: error("computing without in-flight future")
         }
         val compute = slot.compute
-        val spawnRevision = slot.revision
+        val run = AsyncRun(slotId, slot, slot.revision)
         val completion = CompletableDeferred<Outcome>()
         slot.inFlight = completion
-        slot.state = SlotState.Computing(spawnRevision)
+        slot.state = SlotState.Computing(slot.revision)
+        // Lazy, so that the job is attached before the compute can run: a write
+        // that supersedes the compute from its first read on finds it to cancel.
         val job =
-            scope.launch {
-                val deps = LinkedHashSet<Int>()
-                val computeCtx = AsyncComputeContext(this@AsyncContext, slotId, deps)
+            scope.launch(start = CoroutineStart.LAZY) {
+                val computeCtx = AsyncComputeContext(this@AsyncContext, run)
                 val result: Result<Any?> =
                     try {
                         Result.success(compute(computeCtx))
@@ -536,40 +547,29 @@ class AsyncContext(
                         Result.failure(e)
                     }
                 locked {
-                    val current = nodes[slotId] as? AsyncNode.Slot
-                    if (current == null) {
-                        // Slot removed during compute — discard, signal retry.
-                        if (!completion.isCompleted) completion.complete(Outcome.Retry)
+                    if (!finishLocked(run)) {
+                        // Slot removed, or stale completion (Computing ->
+                        // Computing): discard, signal retry.
+                        completion.complete(Outcome.Retry)
                         return@launch
                     }
-                    if (current.revision != spawnRevision) {
-                        // Stale completion (Computing -> Computing): discard, retry.
-                        if (!completion.isCompleted) completion.complete(Outcome.Retry)
-                        return@launch
-                    }
-                    updateDependenciesLocked(slotId, deps)
                     result
                         .onSuccess { value ->
-                            current.state = SlotState.Resolved
-                            current.value = value
-                            current.inFlight = null
-                            current.job = null
+                            slot.state = SlotState.Resolved
+                            slot.value = value
+                            slot.inFlight = null
+                            slot.job = null
                             completion.complete(Outcome.Resolved(value))
                         }.onFailure { err ->
-                            current.state = SlotState.Error
-                            current.inFlight = null
-                            current.job = null
+                            slot.state = SlotState.Error
+                            slot.inFlight = null
+                            slot.job = null
                             completion.complete(Outcome.Failed(err))
                         }
                 }
             }
-        // Attach the in-flight job for cancellation, but only if the slot is
-        // still Computing (under an inline dispatcher the compute may already
-        // have resolved by the time launch returns).
-        locked {
-            val s = nodes[slotId] as? AsyncNode.Slot
-            if (s != null && s.state is SlotState.Computing) s.job = job
-        }
+        slot.job = job
+        job.start()
         return completion
     }
 
@@ -907,34 +907,54 @@ class AsyncContext(
         for (dependent in dependents) scheduleEffectLocked(dependent)
     }
 
-    private fun updateDependenciesLocked(
-        nodeId: Int,
-        newDeps: Set<Int>,
+    /**
+     * Record that [run] reads [dependencyId], before it does. The edge exists from
+     * here on, so a write that lands while the run is still going is not missed. A
+     * run that is over or superseded adds none: its node may be another by now.
+     */
+    internal fun registerRead(
+        run: AsyncRun,
+        dependencyId: Int,
     ) {
-        val node = nodes[nodeId] ?: return
+        locked {
+            if (!isCurrentLocked(run)) return
+            run.reads.add(dependencyId)
+            registerDependencyLocked(dependencyId, run.id)
+        }
+    }
+
+    /** Whether what [run] reads and returns still counts. Caller holds [lock]. */
+    private fun isCurrentLocked(run: AsyncRun): Boolean {
+        val node = nodes.getOrNull(run.id)
+        if (run.finished || node !== run.node) return false
+        return node !is AsyncNode.Slot || (node.revision == run.revision && node.state !is SlotState.Resolved)
+    }
+
+    /**
+     * End [run]. If it is still current, drop the edges of earlier runs that it did
+     * not read again, and return true. Its own are registered already; one that is
+     * gone by now belonged to a node disposed since. Caller holds [lock].
+     */
+    private fun finishLocked(run: AsyncRun): Boolean {
+        val current = isCurrentLocked(run)
+        run.finished = true
+        if (!current) return false
+        val node = nodes[run.id]
         val old =
             when (node) {
                 is AsyncNode.Slot -> node.dependencies
                 is AsyncNode.Effect -> node.dependencies
-                is AsyncNode.Cell -> return
+                else -> return true
             }
-        for (oldId in old - newDeps) {
-            (nodes[oldId] as? AsyncNode.Slot)?.dependents?.remove(nodeId)
-            (nodes[oldId] as? AsyncNode.Cell)?.dependents?.remove(nodeId)
-        }
+        for (id in old) if (id !in run.reads) detachDependentLocked(id, run.id)
+        // In the order of this run's reads, which [computeInOrder] follows.
+        val kept = run.reads.filterTo(LinkedHashSet()) { it in old }
         when (node) {
-            is AsyncNode.Slot -> {
-                node.dependencies = LinkedHashSet(newDeps)
-            }
-            is AsyncNode.Effect -> {
-                node.dependencies = LinkedHashSet(newDeps)
-            }
-            is AsyncNode.Cell -> {}
+            is AsyncNode.Slot -> node.dependencies = kept
+            is AsyncNode.Effect -> node.dependencies = kept
+            else -> {}
         }
-        for (newId in newDeps) {
-            (nodes[newId] as? AsyncNode.Slot)?.dependents?.add(nodeId)
-            (nodes[newId] as? AsyncNode.Cell)?.dependents?.add(nodeId)
-        }
+        return true
     }
 
     private fun registerDependencyLocked(
@@ -957,74 +977,73 @@ class AsyncContext(
     }
 
     private fun flushEffects() {
-        val ids: List<Int> =
+        val runs =
             locked {
-                val drained = pendingEffects.toList()
+                val planned = pendingEffects.mapNotNull(::planEffectLocked)
                 pendingEffects.clear()
                 scheduledEffects.clear()
-                drained
+                planned
             }
-        for (id in ids) {
-            val plan: Pair<Job?, suspend AsyncComputeContext.() -> (suspend () -> Unit)?>? =
-                locked {
-                    val node =
-                        nodes[id] as? AsyncNode.Effect
-                            ?: return@locked null
-                    if (!node.forceRun) return@locked null
-                    node.forceRun = false
-                    node.runJob to node.effectFn
-                }
-            if (plan == null) continue
-            val (prior, effectFn) = plan
-            val runJob =
-                scope.launch {
-                    // Serialized per effect: wait for the previous run to settle.
-                    prior?.join()
-                    val prevCleanup =
-                        locked {
-                            val node = nodes[id] as? AsyncNode.Effect
-                            node?.cleanup?.also { node.cleanup = null }
-                        }
-                    // Cleanup-before-body.
-                    if (prevCleanup != null) {
-                        try {
-                            prevCleanup()
-                        } catch (_: Throwable) {
-                        }
-                    }
-                    if (!isActive) return@launch
-                    val deps = LinkedHashSet<Int>()
-                    val computeCtx = AsyncComputeContext(this@AsyncContext, id, deps)
-                    val newCleanup: (suspend () -> Unit)? =
-                        try {
-                            computeCtx.effectFn()
-                        } catch (_: Throwable) {
-                            null
-                        }
-                    var disposed = false
+        runs.forEach(Job::start)
+    }
+
+    /**
+     * The next run of effect [id], not started yet. It is the node's run from here
+     * on, so a write during its body schedules a run that waits for it. Caller holds
+     * [lock], and starts the job once the lock is free.
+     */
+    private fun planEffectLocked(id: Int): Job? {
+        val node = nodes[id] as? AsyncNode.Effect ?: return null
+        if (!node.forceRun) return null
+        node.forceRun = false
+        // Emptied when read: a lazy job keeps its block, so a plain capture would
+        // chain every past run of the effect to the latest.
+        val previous = AtomicReference(node.runJob)
+        val runJob =
+            scope.launch(start = CoroutineStart.LAZY) {
+                // Serialized per effect: wait for the previous run to settle.
+                previous.getAndSet(null)?.join()
+                val prevCleanup =
                     locked {
-                        val node = nodes[id] as? AsyncNode.Effect
-                        if (node == null) {
-                            disposed = true
-                        } else {
-                            updateDependenciesLocked(id, deps)
-                            node.cleanup = newCleanup
-                        }
+                        // A disposed node's cleanup belongs to its disposal.
+                        if (nodes.getOrNull(id) !== node) return@launch
+                        node.cleanup?.also { node.cleanup = null }
                     }
-                    // Disposed mid-run — undo this run's side effects (outside the lock).
-                    if (disposed) {
-                        newCleanup?.let { c ->
-                            try {
-                                c()
-                            } catch (_: Throwable) {
-                            }
+                // Cleanup-before-body.
+                if (prevCleanup != null) {
+                    try {
+                        prevCleanup()
+                    } catch (_: Throwable) {
+                    }
+                }
+                if (!isActive) return@launch
+                val run = AsyncRun(id, node, revision = 0L)
+                val computeCtx = AsyncComputeContext(this@AsyncContext, run)
+                val effectFn = node.effectFn
+                val newCleanup: (suspend () -> Unit)? =
+                    try {
+                        computeCtx.effectFn()
+                    } catch (_: Throwable) {
+                        null
+                    }
+                val disposed =
+                    locked {
+                        val current = finishLocked(run)
+                        if (current) node.cleanup = newCleanup
+                        !current
+                    }
+                // Disposed mid-run — undo this run's side effects (outside the lock).
+                if (disposed) {
+                    newCleanup?.let { c ->
+                        try {
+                            c()
+                        } catch (_: Throwable) {
                         }
                     }
                 }
-            locked {
-                (nodes[id] as? AsyncNode.Effect)?.runJob = runJob
             }
-        }
+        node.runJob = runJob
+        return runJob
     }
 
     /** Snapshot of a slot's state machine, for tests/diagnostics. */
@@ -1051,8 +1070,7 @@ class AsyncContext(
  */
 class AsyncComputeContext internal constructor(
     private val ctx: AsyncContext,
-    private val nodeId: Int,
-    private val dependencies: MutableSet<Int>,
+    private val run: AsyncRun,
     /** How many inline computes this one is nested in. */
     private val depth: Int = 0,
     /** A dependency that was computed before this compute, and threw. */
@@ -1060,7 +1078,7 @@ class AsyncComputeContext internal constructor(
 ) {
     /** Read a source synchronously, recording it as a dependency. */
     fun <T : Any> get(handle: AsyncContext.AsyncSource<T>): T {
-        dependencies.add(handle.id)
+        ctx.registerRead(run, handle.id)
         return ctx.get(handle)
     }
 
@@ -1070,7 +1088,7 @@ class AsyncComputeContext internal constructor(
      * [AsyncContext.computedAsync] can still be pending and must use [getAsync].
      */
     fun <T : Any> get(handle: AsyncContext.AsyncComputed<T>): T? {
-        dependencies.add(handle.id)
+        ctx.registerRead(run, handle.id)
         if (failed?.id == handle.id) throw failed.thrown
         @Suppress("UNCHECKED_CAST")
         return ctx.doGet(handle.id, depth) as T?
@@ -1081,7 +1099,7 @@ class AsyncComputeContext internal constructor(
 
     /** Await a slot value, recording it as a dependency before awaiting. */
     suspend fun <T : Any> getAsync(handle: AsyncContext.AsyncComputed<T>): T {
-        dependencies.add(handle.id)
+        ctx.registerRead(run, handle.id)
         return ctx.getAsync(handle)
     }
 
@@ -1090,7 +1108,7 @@ class AsyncComputeContext internal constructor(
         "Signal handles are retired by the Cell kernel (#lzcellkernel); retained for staged compatibility.",
     )
     suspend fun <T : Any> getAsync(signal: AsyncContext.AsyncSignalHandle<T>): T {
-        dependencies.add(signal.slot.id)
+        ctx.registerRead(run, signal.slot.id)
         return ctx.getAsync(signal.slot)
     }
 }
@@ -1150,6 +1168,18 @@ private sealed class Outcome {
 }
 
 private object RETRY_SYNC_COMPUTE
+
+/** One run of the compute or effect body of [node], which had [id] when it began. */
+internal class AsyncRun(
+    val id: Int,
+    /** Only compared: an id is recycled, the node is not. */
+    val node: Any,
+    val revision: Long,
+) {
+    /** What the body read so far. Guarded, like [finished], by the context's lock. */
+    val reads = LinkedHashSet<Int>()
+    var finished = false
+}
 
 /** What computing slot [id] threw. */
 internal class FailedRead(
