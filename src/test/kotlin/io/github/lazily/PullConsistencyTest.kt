@@ -1,7 +1,9 @@
 package io.github.lazily
 
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.runBlocking
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.random.Random
 import kotlin.test.Test
@@ -114,7 +116,11 @@ private class LockedGraph : IntGraph() {
 private class SuspendingGraph(
     private val inline: Boolean,
 ) : IntGraph() {
-    val ctx = AsyncContext()
+    // A compute blocks its thread while it reads another node, see [computed]. On
+    // the default dispatcher, with one thread per core, all of them could wait for
+    // a compute that no thread is left to run.
+    private val threads = Executors.newCachedThreadPool().asCoroutineDispatcher()
+    val ctx = AsyncContext(threads)
     val nodes = ArrayList<Any>()
 
     @Suppress("UNCHECKED_CAST")
@@ -182,7 +188,10 @@ private class SuspendingGraph(
 
     override fun settle() = runBlocking { ctx.settle() }
 
-    override fun close() = ctx.close()
+    override fun close() {
+        ctx.close()
+        threads.close()
+    }
 }
 
 /**
