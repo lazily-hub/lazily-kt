@@ -409,9 +409,9 @@ class LosslessTreeCrdt private constructor(
         insert: String,
     ) {
         val s = leafText(node)
-        val start = Utf8Offsets.byteToUtf16(s, atByte) ?: throw TreeException("offset not on a char boundary")
+        val start = Utf8Offsets.byteToCodePoint(s, atByte) ?: throw TreeException("offset not on a char boundary")
         val end =
-            Utf8Offsets.byteToUtf16(s, atByte + deleteBytes)
+            Utf8Offsets.byteToCodePoint(s, atByte + deleteBytes)
                 ?: throw TreeException("offset not on a char boundary")
         val deleteCount = end - start
 

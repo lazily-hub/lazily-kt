@@ -5,15 +5,15 @@ package io.github.lazily
 // The lossless-tree protocol carries leaf-local text offsets as **UTF-8 byte
 // offsets** (lazily-spec § Offset policy): agent-doc documents are UTF-8 files
 // and parser spans are byte ranges. No binding may treat UTF-16 code units as
-// wire offsets. The JVM's `String` is UTF-16, and this library's [TextCrdt] is
-// `Char`-granular (one element per UTF-16 code unit), so the two byte-taking
-// mutators must convert a wire byte offset to the host index model here:
+// wire offsets. The JVM's `String` is UTF-16, and [TextCrdt] has one element per
+// code point, so the two byte-taking mutators convert a wire byte offset here:
 //
-// - [byteToUtf16] — for `editLeaf`, whose delete/insert run against the leaf's
-//   [TextCrdt] at UTF-16 `Char` indices.
-// - [byteToCodePoint] / [codePointToUtf16] — for `splitLeaf`, whose wire
-//   `at_char` is a Unicode **scalar (code-point) count** so it means the same
-//   split point in every binding regardless of the host string model.
+// - [byteToCodePoint] — for `editLeaf`, whose delete/insert run against the
+//   leaf's [TextCrdt], and for `splitLeaf`, whose wire `at_char` is a Unicode
+//   **scalar (code-point) count** so it means the same split point in every
+//   binding regardless of the host string model.
+// - [codePointToUtf16] — for applying a split to the leaf's `String`.
+// - [byteToUtf16] — for a host that cuts the `String` itself.
 //
 // Every conversion rejects an offset that is out of range or does not land on a
 // UTF-8 character boundary (returns `null`), so a bad offset fails closed rather

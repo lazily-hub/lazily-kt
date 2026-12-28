@@ -35,7 +35,7 @@ data class OpId(
 }
 
 private class Elem(
-    val ch: Char,
+    val codePoint: Int,
     val origin: OpId?,
 ) {
     // `null` while live; `Some(deleteOp)` once tombstoned. Carrying the delete's
@@ -50,16 +50,31 @@ private class Elem(
  * `deltaSince(emptyMap())`; rebuilding a replica via [TextCrdt.applyDelta]
  * preserves each character's [OpId] identity so later concurrent edits still merge
  * conflict-free.
+ *
+ * [ch] is one Unicode code point, so two UTF-16 units outside the basic plane:
+ * every binding makes one element per code point, and ids must match.
  */
 data class TextOp(
     val id: OpId,
-    val ch: Char,
+    val ch: String,
     val origin: OpId?,
     val deleted: OpId?,
-)
+) {
+    constructor(id: OpId, ch: Char, origin: OpId?, deleted: OpId?) : this(id, ch.toString(), origin, deleted)
+
+    init {
+        requireCodePoint(ch)
+    }
+}
+
+private fun requireCodePoint(ch: String): Int {
+    require(ch.isNotEmpty() && ch.codePointCount(0, ch.length) == 1) { "a text element is one code point, got `$ch`" }
+    return ch.codePointAt(0)
+}
 
 /**
  * A character-granular, mergeable text buffer for concurrent free-text edits.
+ * A character is a Unicode code point; indexes and lengths count code points.
  *
  * Merge is commutative, associative, and idempotent; out-of-order, duplicated,
  * or batched delivery all converge.
@@ -95,7 +110,7 @@ class TextCrdt private constructor(
 
     private fun copyElems(): MutableMap<OpId, Elem> {
         val out = LinkedHashMap<OpId, Elem>()
-        for ((id, e) in elems) out[id] = Elem(e.ch, e.origin).apply { deleted = e.deleted }
+        for ((id, e) in elems) out[id] = Elem(e.codePoint, e.origin).apply { deleted = e.deleted }
         return out
     }
 
@@ -111,11 +126,22 @@ class TextCrdt private constructor(
     fun insert(
         index: Int,
         ch: Char,
+    ) = insertCodePoint(index, ch.code)
+
+    /** Insert the single code point [ch] at visible index [index]. */
+    fun insert(
+        index: Int,
+        ch: String,
+    ) = insertCodePoint(index, requireCodePoint(ch))
+
+    private fun insertCodePoint(
+        index: Int,
+        codePoint: Int,
     ) {
         val visible = orderedIds(includeDeleted = false)
         val origin = if (index == 0) null else visible.getOrNull(index - 1)
         val id = nextId()
-        elems[id] = Elem(ch, origin)
+        elems[id] = Elem(codePoint, origin)
         invalidateOrdered()
     }
 
@@ -133,9 +159,9 @@ class TextCrdt private constructor(
     ) {
         val visible = orderedIds(includeDeleted = false)
         var origin: OpId? = if (index == 0) null else visible.getOrNull(index - 1)
-        for (ch in s) {
+        for (codePoint in s.codePoints()) {
             val id = nextId()
-            elems[id] = Elem(ch, origin)
+            elems[id] = Elem(codePoint, origin)
             origin = id
         }
         invalidateOrdered()
@@ -159,7 +185,7 @@ class TextCrdt private constructor(
     fun text(): String {
         val ids = orderedIds(includeDeleted = false)
         val sb = StringBuilder(ids.size)
-        for (id in ids) elems[id]?.let { sb.append(it.ch) }
+        for (id in ids) elems[id]?.let { sb.appendCodePoint(it.codePoint) }
         return sb.toString()
     }
 
@@ -240,7 +266,7 @@ class TextCrdt private constructor(
                     }
                 if (e.deleted != prevDeleted) anyChange = true
             } else {
-                elems[id] = Elem(oe.ch, oe.origin).apply { deleted = oe.deleted }
+                elems[id] = Elem(oe.codePoint, oe.origin).apply { deleted = oe.deleted }
                 anyChange = true
             }
         }
@@ -280,7 +306,7 @@ class TextCrdt private constructor(
         for ((id, e) in elems) {
             val insertNew = !seen(id)
             val deleteNew = e.deleted?.let { !seen(it) } ?: false
-            if (insertNew || deleteNew) out.add(TextOp(id, e.ch, e.origin, e.deleted))
+            if (insertNew || deleteNew) out.add(TextOp(id, String(Character.toChars(e.codePoint)), e.origin, e.deleted))
         }
         return out
     }
@@ -307,7 +333,7 @@ class TextCrdt private constructor(
                     }
                 if (e.deleted != prevDeleted) anyChange = true
             } else {
-                elems[op.id] = Elem(op.ch, op.origin).apply { deleted = op.deleted }
+                elems[op.id] = Elem(op.ch.codePointAt(0), op.origin).apply { deleted = op.deleted }
                 anyChange = true
             }
         }

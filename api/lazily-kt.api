@@ -7007,6 +7007,7 @@ public final class io/github/lazily/TextCrdt : io/github/lazily/CrdtTree {
 	public final fun fork (J)Lio/github/lazily/TextCrdt;
 	public final fun gcWith (Lkotlin/jvm/functions/Function1;)I
 	public final fun insert (IC)V
+	public final fun insert (ILjava/lang/String;)V
 	public final fun insertString (ILjava/lang/String;)V
 	public final fun isEmpty ()Z
 	public final fun len ()I
@@ -7027,14 +7028,15 @@ public final class io/github/lazily/TextCrdtKt {
 
 public final class io/github/lazily/TextOp {
 	public fun <init> (Lio/github/lazily/OpId;CLio/github/lazily/OpId;Lio/github/lazily/OpId;)V
+	public fun <init> (Lio/github/lazily/OpId;Ljava/lang/String;Lio/github/lazily/OpId;Lio/github/lazily/OpId;)V
 	public final fun component1 ()Lio/github/lazily/OpId;
-	public final fun component2 ()C
+	public final fun component2 ()Ljava/lang/String;
 	public final fun component3 ()Lio/github/lazily/OpId;
 	public final fun component4 ()Lio/github/lazily/OpId;
-	public final fun copy (Lio/github/lazily/OpId;CLio/github/lazily/OpId;Lio/github/lazily/OpId;)Lio/github/lazily/TextOp;
-	public static synthetic fun copy$default (Lio/github/lazily/TextOp;Lio/github/lazily/OpId;CLio/github/lazily/OpId;Lio/github/lazily/OpId;ILjava/lang/Object;)Lio/github/lazily/TextOp;
+	public final fun copy (Lio/github/lazily/OpId;Ljava/lang/String;Lio/github/lazily/OpId;Lio/github/lazily/OpId;)Lio/github/lazily/TextOp;
+	public static synthetic fun copy$default (Lio/github/lazily/TextOp;Lio/github/lazily/OpId;Ljava/lang/String;Lio/github/lazily/OpId;Lio/github/lazily/OpId;ILjava/lang/Object;)Lio/github/lazily/TextOp;
 	public fun equals (Ljava/lang/Object;)Z
-	public final fun getCh ()C
+	public final fun getCh ()Ljava/lang/String;
 	public final fun getDeleted ()Lio/github/lazily/OpId;
 	public final fun getId ()Lio/github/lazily/OpId;
 	public final fun getOrigin ()Lio/github/lazily/OpId;
