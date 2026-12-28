@@ -1479,7 +1479,7 @@ fi
 # ledger. Derived from the completed gate's own report — re-pinned to 180/180
 # when egress/effect_cas.json (9 scenarios, #lzeffectcas) began replaying.
 # Override only for the n+1 exactness probe; never lower it to repair a red run.
-MIN_SCENARIOS="${MIN_SCENARIOS:-180}"
+MIN_SCENARIOS="${MIN_SCENARIOS:-189}"
 if [ "$sc_replayed" -lt "$MIN_SCENARIOS" ]; then
   echo "ERROR: the runtime ledger records only $sc_replayed replayed scenario(s)," >&2
   echo "       expected >= MIN_SCENARIOS=$MIN_SCENARIOS. The replay population shrank;" >&2
