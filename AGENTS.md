@@ -106,7 +106,8 @@ and `Reactive.trackedSharedRead_registers_edge` formal pins.
       The sync scopes are `AutoCloseable`, so `ctx.scope().use { }` is the
       lexical form; `AsyncTeardownScope.end()` suspends (it awaits cancellation
       of in-flight work), so `use` cannot apply and `AsyncContext.withScope { }`
-      is the bracket instead.
+      is the bracket instead, and it finishes also when its coroutine is
+      cancelled.
     - `dependentCount`/`dependencyCount`/`isDisposed` over the sealed
       `GraphNode`/`ThreadSafeGraphNode`/`AsyncGraphNode` markers: **counts,
       never collections**, so graph shape is assertable with no path to the

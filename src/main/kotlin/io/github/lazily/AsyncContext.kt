@@ -1,21 +1,28 @@
 package io.github.lazily
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
 /**
  * An async reactive graph — the Kotlin counterpart of `lazily-rs::AsyncContext`
@@ -654,6 +661,7 @@ class AsyncContext(
 
     /** What a locked teardown leaves for the suspending tail to finish. */
     private class DisposePlan(
+        @JvmField val node: AsyncNode,
         @JvmField val superseded: List<Superseded>,
         @JvmField val cleanup: (suspend () -> Unit)?,
         @JvmField val runJob: Job?,
@@ -671,13 +679,29 @@ class AsyncContext(
                 disposeLocked(node.nodeId, resolved)
             } ?: return
         plan.superseded.forEach(Superseded::release)
-        plan.runJob?.cancelAndJoin()
+        plan.runJob?.let { run ->
+            run.cancel()
+            // An effect that disposes itself is that run, and cannot wait for its own
+            // end. It stops here instead, unless [AsyncTeardownScope.end] has more to do.
+            if (currentCoroutineContext()[EffectRun]?.node === plan.node) {
+                currentCoroutineContext().ensureActive()
+            } else {
+                run.join()
+            }
+        }
         plan.cleanup?.let { c ->
             try {
                 c()
             } catch (_: Throwable) {
             }
         }
+    }
+
+    /** Marks the coroutine of a run of [node], and the coroutines started in it. */
+    private class EffectRun(
+        @JvmField val node: AsyncNode,
+    ) : AbstractCoroutineContextElement(EffectRun) {
+        companion object Key : CoroutineContext.Key<EffectRun>
     }
 
     /** Tear down an async slot. See [disposeNode]. */
@@ -743,7 +767,7 @@ class AsyncContext(
                 disposalDepth--
             }
         }
-        return DisposePlan(superseded, cleanup, runJob)
+        return DisposePlan(node, superseded, cleanup, runJob)
     }
 
     /** Remove [dependentId] from [depId]'s reverse edge set. Caller holds [lock]. */
@@ -768,19 +792,29 @@ class AsyncContext(
     fun scope(): AsyncTeardownScope = AsyncTeardownScope(this)
 
     /**
-     * Run [body] with a teardown scope ended when it returns, even on a throw —
-     * the suspending analogue of `ctx.scope().use { ... }`.
+     * Run [body] with a teardown scope ended when it returns, even on a throw or a
+     * cancellation — the suspending analogue of `ctx.scope().use { ... }`. An error
+     * of [body] reaches the caller; otherwise a cancellation does, also one that
+     * arrives while the scope ends.
      *
      * `use` is not available here because [AsyncTeardownScope.end] suspends, and
      * `AutoCloseable.close` cannot. This is the bracket in its place.
      */
     suspend fun <R> withScope(body: suspend (AsyncTeardownScope) -> R): R {
         val scope = scope()
-        try {
-            return body(scope)
-        } finally {
-            scope.end()
-        }
+        val result =
+            try {
+                body(scope)
+            } catch (error: Throwable) {
+                try {
+                    scope.end()
+                } catch (_: CancellationException) {
+                    // The scope has ended all the same, and [error] came first.
+                }
+                throw error
+            }
+        scope.end()
+        return result
     }
 
     // -- Signal (eager) ---------------------------------------------------
@@ -1000,7 +1034,7 @@ class AsyncContext(
         // chain every past run of the effect to the latest.
         val previous = AtomicReference(node.runJob)
         val runJob =
-            scope.launch(start = CoroutineStart.LAZY) {
+            scope.launch(EffectRun(node), start = CoroutineStart.LAZY) {
                 // Serialized per effect: wait for the previous run to settle.
                 previous.getAndSet(null)?.join()
                 val prevCleanup =
@@ -1266,12 +1300,19 @@ class AsyncTeardownScope internal constructor(
      * Sequential rather than concurrent on purpose: reverse creation order is
      * only observable if the cleanups actually run in that order, and
      * `disposeScope_eq_disposeAll` compares against a sequential fold.
+     *
+     * Cancelling the caller does not stop this: a member left behind would stay
+     * subscribed, with nothing to dispose it. The cleanups run to their end, and
+     * then the cancellation is thrown.
      */
     suspend fun end() {
         if (ended) return
         ended = true
-        for (i in owned.indices.reversed()) ctx.disposeNode(owned[i])
-        owned.clear()
+        withContext(NonCancellable) {
+            for (i in owned.indices.reversed()) ctx.disposeNode(owned[i])
+            owned.clear()
+        }
+        currentCoroutineContext().ensureActive()
     }
 
     override fun toString(): String = if (ended) "AsyncTeardownScope(ended)" else "AsyncTeardownScope(${owned.size} owned)"
