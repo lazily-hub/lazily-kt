@@ -1,12 +1,12 @@
 package io.github.lazily
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.longOrNull
 import java.io.ByteArrayOutputStream
 
 /**
@@ -131,8 +131,12 @@ private class Packer(
         // an integer, string, or byte sequence). Refusing here keeps a future
         // double-valued field from silently acquiring a wire form nothing
         // agreed on, rather than encoding one this packer cannot read back.
-        val number = value.longOrNull ?: MsgpackCodec.fail("frames carry no floating-point fields: ${value.content}")
-        int(number)
+        value.content.toLongOrNull()?.let { return int(it) }
+        val number =
+            value.content.toULongOrNull()
+                ?: MsgpackCodec.fail("frames carry only integers of at most 64 bits, and no floating-point fields: ${value.content}")
+        byte(0xcf)
+        raw(number.toLong(), 8)
     }
 
     private fun bool(value: Boolean) = byte(if (value) 0xc3 else 0xc2)
@@ -322,7 +326,7 @@ private class Unpacker(
             tag == 0xcc -> JsonPrimitive(uint(1))
             tag == 0xcd -> JsonPrimitive(uint(2))
             tag == 0xce -> JsonPrimitive(uint(4))
-            tag == 0xcf -> JsonPrimitive(unsigned64())
+            tag == 0xcf -> unsigned64()
             tag == 0xd0 -> JsonPrimitive(uint(1).toByte().toLong())
             tag == 0xd1 -> JsonPrimitive(uint(2).toShort().toLong())
             tag == 0xd2 -> JsonPrimitive(uint(4).toInt().toLong())
@@ -369,11 +373,9 @@ private class Unpacker(
         return value
     }
 
-    private fun unsigned64(): Long {
-        val value = uint(8)
-        if (value < 0) MsgpackCodec.fail("uint64 field exceeds the signed 64-bit range this binding stores")
-        return value
-    }
+    /** The exact value, as `json` reads it. The field that takes it decides whether it is in range. */
+    @OptIn(ExperimentalSerializationApi::class) // JsonPrimitive(ULong)
+    private fun unsigned64(): JsonPrimitive = JsonPrimitive(uint(8).toULong())
 
     private fun str(len: Int): String {
         if (len > buf.size - pos) MsgpackCodec.fail("frame truncated inside a string of $len bytes")

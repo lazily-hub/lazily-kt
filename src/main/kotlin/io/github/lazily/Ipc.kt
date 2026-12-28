@@ -1,5 +1,6 @@
 package io.github.lazily
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -82,6 +83,16 @@ private fun JsonObject.required(name: String): JsonElement =
     this[name] ?: throw IpcDecodeException.Malformed("missing required field: $name")
 
 private fun JsonObject.longField(name: String): Long = required(name).jsonPrimitive.long
+
+private val decimalDigits = Regex("[0-9]+")
+
+/** Read a field whose whole u64 range is legal, as the `Long` holding its 64 bits. */
+private fun JsonObject.u64BitsField(name: String): Long {
+    val raw = required(name)
+    val digits = (raw as? JsonPrimitive)?.takeUnless { it.isString }?.content?.takeIf { decimalDigits.matches(it) }
+    return digits?.toULongOrNull()?.toLong()
+        ?: throw IpcDecodeException.Malformed("$name must be an unsigned 64-bit integer, got $raw")
+}
 
 /**
  * Read an optional [NodeKey], treating BOTH an omitted field and an explicit
@@ -195,6 +206,10 @@ data class ShmBlobRef(
     val len: Long,
     val generation: Long,
     val epoch: Long,
+    /**
+     * The 64 bits of the payload's checksum, which is a u64 on the wire. A
+     * checksum above 2^63 - 1 is negative here; `checksum.toULong()` is its value.
+     */
     val checksum: Long,
     /**
      * Which pluggable [BlobBackend] resolves this descriptor (`#lzzcpy` wire
@@ -205,13 +220,14 @@ data class ShmBlobRef(
      */
     val backend: BlobBackendKind = BlobBackendKind.Shm,
 ) {
+    @OptIn(ExperimentalSerializationApi::class) // JsonPrimitive(ULong)
     fun toJson(): JsonObject =
         buildJsonObject {
             put("offset", offset)
             put("len", len)
             put("generation", generation)
             put("epoch", epoch)
-            put("checksum", checksum)
+            put("checksum", JsonPrimitive(checksum.toULong()))
             if (!backend.isDefault) put("backend", backend.wire)
         }
 
@@ -223,7 +239,7 @@ data class ShmBlobRef(
                 len = obj.longField("len"),
                 generation = obj.longField("generation"),
                 epoch = obj.longField("epoch"),
-                checksum = obj.longField("checksum"),
+                checksum = obj.u64BitsField("checksum"),
                 // `backend` is optional, and its ABSENCE is the one lenient case
                 // (#lzblobbackendstrict):
                 //

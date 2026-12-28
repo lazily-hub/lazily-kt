@@ -95,8 +95,8 @@ class NodeIdExactRangeConformanceTest {
             // as a rounded double. That is the json half of the refusal.
             null
         } catch (e: MsgpackCodecException) {
-            // The msgpack half: `Unpacker.unsigned64` already refuses a `uint 64`
-            // above Long.MAX_VALUE instead of wrapping it to a negative id.
+            // A frame the msgpack reader cannot read at all. An over-range `uint 64`
+            // reaches the field as its exact value and is refused as in json.
             null
         } catch (e: IllegalArgumentException) {
             null
