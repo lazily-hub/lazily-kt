@@ -329,18 +329,31 @@ class TextCrdt private constructor(
      * collected. Returns the number of elements collected.
      */
     fun gcWith(isStable: (OpId) -> Boolean): Int {
+        // How many elements name each id as their left origin. Collecting an
+        // element releases its own origin, which may then be collected too, so
+        // one pass over the document plus this worklist reaches the same
+        // fixpoint as rescanning the whole document per collected layer.
+        val references = HashMap<OpId, Int>()
+        for (e in elems.values) e.origin?.let { references[it] = (references[it] ?: 0) + 1 }
+
+        fun collectable(id: OpId): Boolean {
+            if (id in references) return false
+            val deleted = elems[id]?.deleted ?: return false
+            return isStable(deleted)
+        }
+        val pending = ArrayDeque(elems.keys.filter { collectable(it) })
         var removed = 0
-        while (true) {
-            val referenced = HashSet<OpId>()
-            for (e in elems.values) e.origin?.let { referenced.add(it) }
-            val collectable =
-                elems.entries
-                    .filter { (id, e) -> e.deleted != null && isStable(e.deleted!!) && id !in referenced }
-                    .map { it.key }
-            if (collectable.isEmpty()) break
-            for (id in collectable) {
-                elems.remove(id)
-                removed += 1
+        while (pending.isNotEmpty()) {
+            val origin = elems.remove(pending.removeLast())?.origin
+            removed += 1
+            if (origin != null) {
+                val left = references.getValue(origin) - 1
+                if (left > 0) {
+                    references[origin] = left
+                } else {
+                    references.remove(origin)
+                    if (collectable(origin)) pending.addLast(origin)
+                }
             }
         }
         if (removed > 0) invalidateOrdered()

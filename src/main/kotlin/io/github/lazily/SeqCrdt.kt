@@ -404,9 +404,15 @@ internal fun keyBetween(
         i += 1
         if (a < b) {
             // We dropped strictly below `hi` at this digit, so deeper digits are
-            // bounded only by `lo`'s tail; recurse with an open top.
-            val loTail = lo?.let { it.copyOfRange(i, it.size) }
-            result.addAll(keyBetween(loTail, null).toList())
+            // bounded only by `lo`'s tail with an open top: copy its 255s, which
+            // leave no room, and take the midpoint above the first other digit.
+            var digit = lo?.getOrNull(i)?.let { it.toInt() and 0xff } ?: 0
+            while (digit == 255) {
+                result.add(255.toByte())
+                i += 1
+                digit = lo?.getOrNull(i)?.let { it.toInt() and 0xff } ?: 0
+            }
+            result.add(((digit + 256) / 2).toByte())
             return result.toByteArray()
         }
         // a == b: shared prefix digit; continue.

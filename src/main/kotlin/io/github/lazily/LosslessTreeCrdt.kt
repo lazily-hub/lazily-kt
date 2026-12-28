@@ -1,5 +1,7 @@
 package io.github.lazily
 
+import java.util.PriorityQueue
+
 // -- Lossless full-document tree CRDT — M1 syntax-agnostic core (#lzlosstree) --
 //
 // Native Kotlin port of `lazily-rs::lossless_tree_crdt`. Where [TextCrdt] is a
@@ -268,9 +270,8 @@ class LosslessTreeCrdt private constructor(
         parent: TreeNodeId,
         id: TreeNodeId,
     ) {
-        childrenByParent.getOrPut(parent) { mutableListOf() }.let { bucket ->
-            if (id !in bucket) bucket.add(id)
-        }
+        // Callers add each node once, when its record is created.
+        childrenByParent.getOrPut(parent) { mutableListOf() }.add(id)
     }
 
     private fun nextOpId(): TreeOpId {
@@ -292,18 +293,16 @@ class LosslessTreeCrdt private constructor(
     /** Render the whole document by concatenating live-leaf text in tree order. */
     fun render(): String {
         val sb = StringBuilder()
-        renderInto(TreeNodeId.ROOT, sb)
-        return sb.toString()
-    }
-
-    private fun renderInto(
-        id: TreeNodeId,
-        sb: StringBuilder,
-    ) {
-        when (val body = nodes[id]?.body ?: return) {
-            is NodeBody.Leaf -> sb.append(body.text.text())
-            is NodeBody.Element -> for (child in liveChildren(id)) renderInto(child, sb)
+        // Explicit stack: how deep the document nests is up to the peers.
+        val pending = arrayListOf(TreeNodeId.ROOT)
+        while (pending.isNotEmpty()) {
+            val id = pending.removeAt(pending.lastIndex)
+            when (val body = nodes[id]?.body ?: continue) {
+                is NodeBody.Leaf -> sb.append(body.text.text())
+                is NodeBody.Element -> pending.addAll(liveChildren(id).asReversed())
+            }
         }
+        return sb.toString()
     }
 
     /** Live nodes excluding the root — grows by one on split, restored on merge. */
@@ -491,38 +490,71 @@ class LosslessTreeCrdt private constructor(
         drainBuffered()
     }
 
+    /**
+     * Apply every buffered op whose dependencies are held, in the order repeated
+     * passes over the buffer would: a pass runs in buffer order, and an op that
+     * becomes ready behind the pass waits for the next one. A blocked op is
+     * looked at again only when the dependency it waits for arrives, so a batch
+     * delivered children-first does not cost a pass per op.
+     */
     private fun drainBuffered() {
-        while (true) {
-            var progressed = false
-            val pending = ArrayList(buffered)
-            buffered.clear()
-            for (op in pending) {
-                if (frontier.contains(op.id)) continue
-                if (dependenciesReady(op)) {
-                    applyOp(op)
-                    record(op)
-                    progressed = true
-                } else {
-                    buffered.add(op)
-                }
+        val ops = ArrayList(buffered)
+        buffered.clear()
+        val blocked = BooleanArray(ops.size)
+        val waiting = HashMap<Any, MutableList<Int>>()
+        var pass = PriorityQueue<Int>(ops.indices.toList())
+        var next = PriorityQueue<Int>()
+
+        fun arrived(
+            dependency: Any,
+            at: Int,
+        ) {
+            waiting.remove(dependency)?.forEach {
+                blocked[it] = false
+                (if (it > at) pass else next).add(it)
             }
-            if (!progressed) break
+        }
+        try {
+            while (pass.isNotEmpty()) {
+                val at = pass.remove()
+                val op = ops[at]
+                if (!frontier.contains(op.id)) {
+                    val missing = missingDependency(op)
+                    if (missing != null) {
+                        waiting.getOrPut(missing) { ArrayList(1) }.add(at)
+                        blocked[at] = true
+                    } else {
+                        applyOp(op)
+                        record(op)
+                        when (val k = op.kind) {
+                            is TreeOpKind.CreateNode -> arrived(k.id, at)
+                            is TreeOpKind.SplitLeaf -> arrived(k.new, at)
+                            else -> Unit
+                        }
+                        arrived(op.id, at)
+                    }
+                }
+                if (pass.isEmpty()) pass = next.also { next = pass }
+            }
+        } finally {
+            ops.filterIndexedTo(buffered) { at, op -> blocked[at] && !frontier.contains(op.id) }
         }
     }
 
-    private fun dependenciesReady(op: TreeOp): Boolean =
-        when (val k = op.kind) {
-            is TreeOpKind.CreateNode -> nodes.containsKey(k.parent)
-            is TreeOpKind.Tombstone -> nodes.containsKey(k.node)
-            is TreeOpKind.Reorder -> nodes.containsKey(k.node)
-            is TreeOpKind.LeafEdit -> nodes.containsKey(k.node) && frontier.contains(k.prev)
-            is TreeOpKind.SplitLeaf -> nodes.containsKey(k.node) && frontier.contains(k.prev)
-            is TreeOpKind.MergeLeaves ->
-                nodes.containsKey(k.left) &&
-                    nodes.containsKey(k.right) &&
-                    frontier.contains(k.prevLeft) &&
-                    frontier.contains(k.prevRight)
+    /** The first node ([TreeNodeId]) or op ([TreeOpId]) that [op] needs and this replica lacks. */
+    private fun missingDependency(op: TreeOp): Any? {
+        fun node(id: TreeNodeId): Any? = id.takeUnless { nodes.containsKey(it) }
+
+        fun held(id: TreeOpId): Any? = id.takeUnless { frontier.contains(it) }
+        return when (val k = op.kind) {
+            is TreeOpKind.CreateNode -> node(k.parent)
+            is TreeOpKind.Tombstone -> node(k.node)
+            is TreeOpKind.Reorder -> node(k.node)
+            is TreeOpKind.LeafEdit -> node(k.node) ?: held(k.prev)
+            is TreeOpKind.SplitLeaf -> node(k.node) ?: held(k.prev)
+            is TreeOpKind.MergeLeaves -> node(k.left) ?: node(k.right) ?: held(k.prevLeft) ?: held(k.prevRight)
         }
+    }
 
     private fun commitLocal(op: TreeOp) {
         applyOp(op)
@@ -650,8 +682,16 @@ internal fun keyBetween(
         result.add(a)
         i += 1
         if (a < b) {
-            val loTail = if (lo != null && i <= lo.size) lo.subList(i, lo.size).toList() else emptyList()
-            result.addAll(keyBetween(loTail, null))
+            // Below `hi` from here on, so only `lo`'s tail bounds the key: copy its
+            // 255s, which leave no room, and take the midpoint above the first
+            // other digit.
+            var digit = lo?.getOrNull(i) ?: 0
+            while (digit == 255) {
+                result.add(255)
+                i += 1
+                digit = lo?.getOrNull(i) ?: 0
+            }
+            result.add((digit + 256) / 2)
             return result
         }
     }
