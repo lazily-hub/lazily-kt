@@ -1198,13 +1198,28 @@ class TeardownScope internal constructor(
      * Idempotent, and safe over members whose own dependencies were already
      * disposed: teardown flows from the scope's owned set, not from
      * reachability.
+     *
+     * An error of an effect cleanup does not stop the teardown. The first one is
+     * thrown when all nodes are gone, with the others as suppressed exceptions.
      */
     fun end() {
         if (ended) return
         ended = true
         // Reverse creation order: dependents before what they read.
-        for (i in owned.indices.reversed()) ctx.disposeNode(owned[i])
+        var first: Throwable? = null
+        for (i in owned.indices.reversed()) {
+            try {
+                ctx.disposeNode(owned[i])
+            } catch (error: Throwable) {
+                if (first == null) {
+                    first = error
+                } else if (error !== first) {
+                    first.addSuppressed(error)
+                }
+            }
+        }
         owned.clear()
+        first?.let { throw it }
     }
 
     /** [end], so `ctx.scope().use { ... }` is the lexical form. */

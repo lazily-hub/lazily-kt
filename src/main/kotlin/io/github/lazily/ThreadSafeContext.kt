@@ -933,8 +933,20 @@ class ThreadSafeTeardownScope internal constructor(
     fun end() {
         if (ended) return
         ended = true
-        for (i in owned.indices.reversed()) ctx.disposeNode(owned[i])
+        var first: Throwable? = null
+        for (i in owned.indices.reversed()) {
+            try {
+                ctx.disposeNode(owned[i])
+            } catch (error: Throwable) {
+                if (first == null) {
+                    first = error
+                } else if (error !== first) {
+                    first.addSuppressed(error)
+                }
+            }
+        }
         owned.clear()
+        first?.let { throw it }
     }
 
     /** [end], so `ctx.scope().use { ... }` is the lexical form. */
