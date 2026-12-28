@@ -155,16 +155,25 @@ class DeepGraphReferenceTest {
         val args = (value as JsonObject).getValue("args").jsonArray
 
         fun text(arg: JsonElement) = recursiveEval(arg).toString()
+
+        fun flag(
+            arg: JsonElement,
+            message: String,
+        ): Boolean =
+            when (val held = recursiveEval(arg)) {
+                is Boolean -> held
+                else -> error(message)
+            }
         return when ((value.getValue("op") as JsonPrimitive).content) {
             "lit" -> recursiveEval(args[0])
             "ref" -> signals[(args[0] as JsonPrimitive).content]
-            "if" -> recursiveEval(if (recursiveEval(args[0]) as? Boolean ?: error("if condition must be a boolean")) args[1] else args[2])
+            "if" -> recursiveEval(if (flag(args[0], "if condition must be a boolean")) args[1] else args[2])
             "eq" -> recursiveEval(args[0]) == recursiveEval(args[1])
             "concat" -> args.joinToString("") { text(it) }
             "trim" -> text(args[0]).trim()
             else ->
                 when ((args[0] as JsonPrimitive).content) {
-                    "not" -> !(recursiveEval(args[1]) as? Boolean ?: error("not expects a boolean"))
+                    "not" -> !flag(args[1], "not expects a boolean")
                     "len" -> (recursiveEval(args[1]) as? String ?: error("len expects a string")).let { it.codePointCount(0, it.length).toLong() }
                     else ->
                         args.drop(1).fold(0L) { sum, arg ->
