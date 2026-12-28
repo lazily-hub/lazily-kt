@@ -19,7 +19,7 @@ private fun receiptsWireObject(
     value: JsonElement,
     fields: List<String>,
 ): JsonObject {
-    val obj = value as? JsonObject ?: throw IllegalArgumentException("$name: expected an object, got $value")
+    val obj = value as? JsonObject ?: throw IllegalArgumentException("$name: expected an object, got ${JsonTree.elideDeep(value)}")
     fields.firstOrNull { it !in obj }?.let { throw IllegalArgumentException("$name: missing field \"$it\"") }
     obj.keys.filter { it !in fields }.minOrNull()?.let { throw IllegalArgumentException("$name: unknown field \"$it\"") }
     return obj
@@ -31,7 +31,7 @@ private fun receiptsWireString(
 ): String {
     val primitive = value as? JsonPrimitive
     if (primitive == null || !primitive.isString) {
-        throw IllegalArgumentException("$name: expected a string, got $value")
+        throw IllegalArgumentException("$name: expected a string, got ${JsonTree.elideDeep(value)}")
     }
     return primitive.content
 }
@@ -45,13 +45,13 @@ private fun receiptsWireU64(
     val primitive = value as? JsonPrimitive
     val literal = primitive?.takeUnless { it.isString }?.content
     return literal?.takeIf { receiptsWireU64Literal.matches(it) }?.toULongOrNull()
-        ?: throw IllegalArgumentException("$name: expected an unsigned integer, got $value")
+        ?: throw IllegalArgumentException("$name: expected an unsigned integer, got ${JsonTree.elideDeep(value)}")
 }
 
 private fun receiptsWireList(
     name: String,
     value: JsonElement,
-): JsonArray = value as? JsonArray ?: throw IllegalArgumentException("$name: expected an array, got $value")
+): JsonArray = value as? JsonArray ?: throw IllegalArgumentException("$name: expected an array, got ${JsonTree.elideDeep(value)}")
 
 /** Outcome vocabulary. observed/accepted are non-terminal; applied/rejected are terminal. */
 enum class ReceiptOutcome(
@@ -176,11 +176,11 @@ sealed interface ReceiptMessage {
         fun decodeJson(data: ByteArray): ReceiptMessage = decodeJson(data.decodeToString())
 
         /** Decode a JSON string strictly. */
-        fun decodeJson(data: String): ReceiptMessage = fromJson(Json.parseToJsonElement(data))
+        fun decodeJson(data: String): ReceiptMessage = fromJson(JsonTree.parse(Json, data))
 
         /** Decode strictly: exactly one known variant tag. */
         fun fromJson(element: JsonElement): ReceiptMessage {
-            val obj = element as? JsonObject ?: throw IllegalArgumentException("ReceiptMessage: expected an object, got $element")
+            val obj = element as? JsonObject ?: throw IllegalArgumentException("ReceiptMessage: expected an object, got ${JsonTree.elideDeep(element)}")
             require(obj.size == 1) { "ReceiptMessage: expected exactly one variant tag, got ${obj.keys.sorted()}" }
             val (tag, body) = obj.entries.single()
             return when (tag) {

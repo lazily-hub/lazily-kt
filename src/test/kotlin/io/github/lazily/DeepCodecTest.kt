@@ -105,6 +105,39 @@ class DeepCodecTest {
     }
 
     @Test
+    fun nested_json_is_not_a_receipt() {
+        val receipt =
+            """{"receipt_id":"r","causation_id":"c","observer":"o","generation":7,"outcome":"applied","reason":null,"payload_hash":null}"""
+
+        fun frame(receipt: String) = "{\"CausalReceipts\":{\"receipts\":[$receipt]}}"
+        for (depth in listOf(20_000, 200_000)) {
+            val arrays = "[".repeat(depth) + "]".repeat(depth)
+            val objects = "{\"a\":".repeat(depth) + "1" + "}".repeat(depth)
+            for (nested in listOf(arrays, objects)) {
+                val refused =
+                    listOf(nested, "{\"CausalReceipts\":$nested}", "{\"CausalReceipts\":{\"receipts\":$nested}}", frame(nested)) +
+                        listOf("\"r\"", "7", "\"applied\"", "null").map { frame(receipt.replaceFirst(":$it", ":$nested")) } +
+                        frame(receipt.replaceFirst("{", "{\"x\":$nested,"))
+                for (text in refused) {
+                    val message = assertFailsWith<IllegalArgumentException>(text.take(60)) { ReceiptMessage.decodeJson(text) }.message!!
+                    assertTrue(message.length < 1_000, message.take(60))
+                    assertFailsWith<IllegalArgumentException> { ReceiptMessage.decodeJson(text.encodeToByteArray()) }
+                }
+            }
+            for (text in listOf("[".repeat(depth), "{\"a\":".repeat(depth), "$arrays]")) {
+                assertFailsWith<SerializationException>(text.take(20)) { ReceiptMessage.decodeJson(text) }
+            }
+        }
+    }
+
+    /** The refusal of a value of ordinary depth quotes it in full. */
+    @Test
+    fun a_refused_receipt_value_is_quoted() {
+        val error = assertFailsWith<IllegalArgumentException> { ReceiptMessage.decodeJson("""{"CausalReceipts":{"receipts":{"a":[1,"b"]}}}""") }
+        assertEquals("""CausalReceipts.receipts: expected an array, got {"a":[1,"b"]}""", error.message)
+    }
+
+    @Test
     fun a_nested_payload_is_relayed_unchanged() {
         for (payload in listOf(arrays, objects)) {
             val sent = "{\"type\":\"relay\",\"to\":1,\"payload\":$payload}"
